@@ -107,10 +107,13 @@ QString resolverVerdict(const ResolverEntry& entry)
     if (resolverHasLatencyOutliers(entry)) {
         return QStringLiteral("Latency outliers");
     }
-    if (entry.stats.medianMs <= 10.0) {
+    const double rankingMedian = entry.uncachedStats.totalCount > 0 && entry.uncachedStats.hasSamples()
+        ? (entry.stats.medianMs + entry.uncachedStats.medianMs) / 2.0
+        : entry.stats.medianMs;
+    if (rankingMedian <= 10.0) {
         return QStringLiteral("Very fast");
     }
-    if (entry.stats.medianMs <= 25.0) {
+    if (rankingMedian <= 25.0) {
         return QStringLiteral("Fast");
     }
     return QStringLiteral("Measured");
@@ -118,19 +121,29 @@ QString resolverVerdict(const ResolverEntry& entry)
 
 bool resolverHasLoss(const ResolverEntry& entry)
 {
-    return entry.stats.hasSamples() && entry.stats.lossPercent > 1.0;
+    if (!entry.stats.hasSamples()) {
+        return false;
+    }
+    const double rankedLoss = entry.uncachedStats.totalCount > 0
+        ? (entry.stats.lossPercent + entry.uncachedStats.lossPercent) / 2.0
+        : entry.stats.lossPercent;
+    return rankedLoss > 1.0;
 }
 
 bool resolverHasLatencyOutliers(const ResolverEntry& entry)
 {
     return entry.stats.hasSamples()
-        && entry.stats.lossPercent <= 1.0
-        && entry.stats.stddevMs > std::max(20.0, entry.stats.medianMs * 3.0);
+        && !resolverHasLoss(entry)
+        && (entry.stats.stddevMs > std::max(20.0, entry.stats.medianMs * 3.0)
+            || (entry.uncachedStats.hasSamples()
+                && entry.uncachedStats.stddevMs > std::max(20.0, entry.uncachedStats.medianMs * 3.0)));
 }
 
 bool resolverIsReliable(const ResolverEntry& entry)
 {
-    return entry.stats.hasSamples() && entry.stats.lossPercent <= 1.0;
+    return entry.stats.hasSamples()
+        && (entry.uncachedStats.totalCount == 0 || entry.uncachedStats.hasSamples())
+        && !resolverHasLoss(entry);
 }
 
 int defaultPortForProtocol(ResolverProtocol protocol)

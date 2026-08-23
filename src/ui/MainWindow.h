@@ -7,6 +7,7 @@
 #include <QMainWindow>
 #include <QPoint>
 #include <QSet>
+#include <QStringList>
 
 class QCheckBox;
 class QComboBox;
@@ -53,7 +54,7 @@ private:
     QComboBox* m_resultFilterCombo = nullptr;
     ResultsTab* m_resultsTab = nullptr;
     QPlainTextEdit* m_log = nullptr;
-    QPlainTextEdit* m_domainsEditor = nullptr;
+    QStringList m_testSites;
     QTimer* m_modelFlushTimer = nullptr;
     QSet<QString> m_currentRunIds;
     QSet<QString> m_hiddenBuiltInResolverIds;
@@ -96,7 +97,7 @@ private:
     void stopBenchmark();
     void exportResults();
     void cloneResults();
-    void saveTestSites();
+    void showTestSitesDialog();
     void importSitesFromBrowser();
     void resetTestSites();
     void showResolverContextMenu(const QPoint& position);

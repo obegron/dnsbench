@@ -1,10 +1,13 @@
 #include "ui/MainWindow.h"
 
 #include "benchmark/PassAggregation.h"
+#include "benchmark/ResultRanking.h"
 #include "detection/SystemDnsDetector.h"
 #include "export/ResultExporter.h"
+#include "model/TestSites.h"
 #include "ui/AddResolverDialog.h"
 #include "ui/ResultsTab.h"
+#include "ui/TestSitesDialog.h"
 #include "ui/TimelineChart.h"
 
 #include <QAction>
@@ -394,6 +397,21 @@ public:
 #endif
     }
 
+    void setCombinedRanking(bool combinedRanking)
+    {
+        if (m_combinedRanking == combinedRanking) {
+            return;
+        }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+        beginFilterChange();
+        m_combinedRanking = combinedRanking;
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+#else
+        m_combinedRanking = combinedRanking;
+        invalidateFilter();
+#endif
+    }
+
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override
     {
@@ -463,6 +481,7 @@ protected:
 
 private:
     ResultFilter m_resultFilter = ResultFilter::All;
+    bool m_combinedRanking = false;
 
     int resultRank(int sourceRow, const QModelIndex& sourceParent = {}) const
     {
@@ -470,11 +489,15 @@ private:
         const QModelIndex lossIndex = sourceModel()->index(sourceRow, ResolverModel::LossColumn, sourceParent);
         const auto status = static_cast<ResolverStatus>(statusIndex.data(Qt::UserRole).toInt());
         const bool hasSamples = statusIndex.data(ResolverModel::HasSamplesRole).toBool();
-        const double lossPercent = lossIndex.data(Qt::UserRole).toDouble();
+        double lossPercent = lossIndex.data(Qt::UserRole).toDouble();
+        const bool hasUncachedSamples = statusIndex.data(ResolverModel::HasUncachedSamplesRole).toBool();
+        if (m_combinedRanking) {
+            lossPercent = (lossPercent + lossIndex.data(ResolverModel::UncachedValueRole).toDouble()) / 2.0;
+        }
 
         switch (status) {
         case ResolverStatus::Finished:
-            if (!hasSamples) {
+            if (!hasSamples || (m_combinedRanking && !hasUncachedSamples)) {
                 return 4;
             }
             return lossPercent <= 1.0 ? 0 : 1;
@@ -507,10 +530,21 @@ private:
         if (status != ResolverStatus::Finished) {
             return false;
         }
-        const double lossPercent = sourceModel()->index(sourceRow, ResolverModel::LossColumn, sourceParent).data(Qt::UserRole).toDouble();
+        const QModelIndex lossIndex = sourceModel()->index(sourceRow, ResolverModel::LossColumn, sourceParent);
+        double lossPercent = lossIndex.data(Qt::UserRole).toDouble();
         const double medianMs = sourceModel()->index(sourceRow, ResolverModel::MedianColumn, sourceParent).data(Qt::UserRole).toDouble();
         const double stddevMs = sourceModel()->index(sourceRow, ResolverModel::StddevColumn, sourceParent).data(Qt::UserRole).toDouble();
-        return lossPercent <= 1.0 && stddevMs > std::max(20.0, medianMs * 3.0);
+        bool hasOutlier = stddevMs > std::max(20.0, medianMs * 3.0);
+        if (m_combinedRanking && statusIndex.data(ResolverModel::HasUncachedSamplesRole).toBool()) {
+            lossPercent = (lossPercent + lossIndex.data(ResolverModel::UncachedValueRole).toDouble()) / 2.0;
+            const QModelIndex medianIndex = sourceModel()->index(sourceRow, ResolverModel::MedianColumn, sourceParent);
+            const QModelIndex stddevIndex = sourceModel()->index(sourceRow, ResolverModel::StddevColumn, sourceParent);
+            const double uncachedMedianMs = medianIndex.data(ResolverModel::UncachedValueRole).toDouble();
+            const double uncachedStddevMs = stddevIndex.data(ResolverModel::UncachedValueRole).toDouble();
+            hasOutlier = hasOutlier
+                || uncachedStddevMs > std::max(20.0, uncachedMedianMs * 3.0);
+        }
+        return lossPercent <= 1.0 && hasOutlier;
     }
 };
 
@@ -1275,39 +1309,6 @@ bool isBuiltInResolverName(const QString& displayName)
     return names.contains(displayName);
 }
 
-bool isReliableResult(const ResolverEntry& entry)
-{
-    return resolverIsReliable(entry);
-}
-
-bool resultLessThan(const ResolverEntry& left, const ResolverEntry& right)
-{
-    const bool leftHasSamples = left.stats.hasSamples();
-    const bool rightHasSamples = right.stats.hasSamples();
-    if (leftHasSamples != rightHasSamples) {
-        return leftHasSamples;
-    }
-    const bool leftReliable = isReliableResult(left);
-    const bool rightReliable = isReliableResult(right);
-    if (leftReliable != rightReliable) {
-        return leftReliable;
-    }
-    if (!leftReliable && left.stats.lossPercent != right.stats.lossPercent) {
-        return left.stats.lossPercent < right.stats.lossPercent;
-    }
-    if (left.stats.medianMs != right.stats.medianMs) {
-        return left.stats.medianMs < right.stats.medianMs;
-    }
-    if (left.uncachedStats.hasSamples() && right.uncachedStats.hasSamples()
-        && left.uncachedStats.medianMs != right.uncachedStats.medianMs) {
-        return left.uncachedStats.medianMs < right.uncachedStats.medianMs;
-    }
-    if (left.stats.p90Ms != right.stats.p90Ms) {
-        return left.stats.p90Ms < right.stats.p90Ms;
-    }
-    return left.stats.meanMs < right.stats.meanMs;
-}
-
 QToolButton* addMenuButton(QToolBar* toolbar, const QString& text, QMenu* menu)
 {
     auto* button = new ToolbarMenuButton(toolbar);
@@ -1476,15 +1477,11 @@ void MainWindow::buildUi()
     monospace.setStyleHint(QFont::Monospace);
     m_log->setFont(monospace);
 
-    m_domainsEditor = new QPlainTextEdit(this);
-    m_domainsEditor->setLineWrapMode(QPlainTextEdit::NoWrap);
-    m_domainsEditor->setFont(monospace);
-    m_domainsEditor->setPlainText(defaultDomains().join(QLatin1Char('\n')));
+    m_testSites = defaultDomains();
 
     auto* tabs = new QTabWidget(this);
     tabs->addTab(m_resultsTab, QStringLiteral("Results"));
     tabs->addTab(m_log, QStringLiteral("Log"));
-    tabs->addTab(m_domainsEditor, QStringLiteral("Sites"));
 
     m_modelFlushTimer = new QTimer(this);
     m_modelFlushTimer->setInterval(100);
@@ -1528,7 +1525,8 @@ void MainWindow::buildUi()
     addMenuButton(toolbar, QStringLiteral("Results"), resultsMenu);
 
     auto* sitesMenu = new QMenu(toolbar);
-    sitesMenu->addAction(QStringLiteral("Save Test Sites"), this, &MainWindow::saveTestSites);
+    sitesMenu->addAction(QStringLiteral("Manage Test Sites..."), this, &MainWindow::showTestSitesDialog);
+    sitesMenu->addSeparator();
     sitesMenu->addAction(QStringLiteral("Import from Browser"), this, &MainWindow::importSitesFromBrowser);
     sitesMenu->addAction(QStringLiteral("Reset Test Sites"), this, &MainWindow::resetTestSites);
     addMenuButton(toolbar, QStringLiteral("Sites"), sitesMenu);
@@ -1740,6 +1738,10 @@ void MainWindow::beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const
     m_currentRunIds.clear();
     for (const ResolverEntry& entry : runEntries) {
         m_currentRunIds.insert(entry.id);
+    }
+
+    if (auto* proxy = dynamic_cast<PinnedSortProxyModel*>(m_proxy)) {
+        proxy->setCombinedRanking(m_uncachedToggle->isChecked());
     }
 
     m_proxy->setDynamicSortFilter(false);
@@ -2009,12 +2011,18 @@ void MainWindow::cloneResults()
     dialog->show();
 }
 
-void MainWindow::saveTestSites()
+void MainWindow::showTestSitesDialog()
 {
+    const bool readOnly = m_controller.isRunning();
+    TestSitesDialog dialog(m_testSites, readOnly, this);
+    if (dialog.exec() != QDialog::Accepted || readOnly) {
+        return;
+    }
+    m_testSites = dialog.sites();
+
     QSettings settings;
-    settings.setValue(QStringLiteral("benchmark/testSites"), m_domainsEditor->toPlainText());
-    appendLogLine(QStringLiteral("Saved test site list."));
-    QMessageBox::information(this, QStringLiteral("Sites Saved"), QStringLiteral("The current Sites list has been saved."));
+    settings.setValue(QStringLiteral("benchmark/testSites"), TestSites::serialize(m_testSites));
+    appendLogLine(QStringLiteral("Saved %1 test site(s).").arg(m_testSites.size()));
 }
 
 void MainWindow::importSitesFromBrowser()
@@ -2073,7 +2081,9 @@ void MainWindow::importSitesFromBrowser()
         return;
     }
 
-    m_domainsEditor->setPlainText(domains.join(QLatin1Char('\n')));
+    m_testSites = domains;
+    QSettings settings;
+    settings.setValue(QStringLiteral("benchmark/testSites"), TestSites::serialize(m_testSites));
     appendLogLine(QStringLiteral("Imported %1 browser site(s) from %2, using the last %3 days.")
         .arg(domains.size())
         .arg(sources.at(selectedIndex).label())
@@ -2088,7 +2098,13 @@ void MainWindow::importSitesFromBrowser()
 
 void MainWindow::resetTestSites()
 {
-    m_domainsEditor->setPlainText(defaultDomains().join(QLatin1Char('\n')));
+    if (m_controller.isRunning()) {
+        QMessageBox::information(this, QStringLiteral("Benchmark Running"), QStringLiteral("Stop the current benchmark before resetting test sites."));
+        return;
+    }
+    m_testSites = defaultDomains();
+    QSettings settings;
+    settings.setValue(QStringLiteral("benchmark/testSites"), TestSites::serialize(m_testSites));
     appendLogLine(QStringLiteral("Restored bundled test site list."));
 }
 
@@ -2257,6 +2273,17 @@ void MainWindow::showResolverDetailsForIndex(const QModelIndex& proxyIndex)
         stream << "Notes: " << entry.resolverNotes << '\n';
     }
     stream << "Verdict: " << resolverVerdict(entry) << '\n';
+    const ResultRanking ranking = rankResolverResults(entries);
+    const ResultRankingMetrics rankingMetrics = resultRankingMetrics(entry, ranking.mode);
+    if (ranking.ranks.contains(entry.id) && rankingMetrics.hasScore) {
+        stream << "Rank: " << ranking.ranks.value(entry.id) << '\n';
+        stream << "Ranking score: " << QString::number(rankingMetrics.scoreMs, 'f', 1) << " ms\n";
+        stream << "Ranking p90: " << QString::number(rankingMetrics.p90ScoreMs, 'f', 1) << " ms\n";
+        stream << "Ranking basis: " << resultRankingBasis(ranking.mode) << '\n';
+        if (ranking.leaderIds.contains(entry.id) && ranking.hasIndistinguishableLeaders()) {
+            stream << "Ranking note: tied for first within measurement variation\n";
+        }
+    }
     stream << "DNSSEC AD: " << (entry.dnssecAuthenticatedDataSeen ? QStringLiteral("seen") : QStringLiteral("not seen")) << "\n\n";
 
     if (entry.stats.hasSamples()) {
@@ -2538,9 +2565,6 @@ void MainWindow::updateConclusions()
             ++dohFinished;
         }
         finished.push_back(entry);
-        if (isReliableResult(entry)) {
-            reliableFinished.push_back(entry);
-        }
         if (!hasStable || entry.stats.stddevMs < stable.stats.stddevMs) {
             stable = entry;
             hasStable = true;
@@ -2548,9 +2572,6 @@ void MainWindow::updateConclusions()
         if (entry.systemResolver && !hasSystem) {
             system = entry;
             hasSystem = true;
-        }
-        if (entry.stats.lossPercent > 1.0) {
-            unreliable.push_back(QStringLiteral("%1 (%2% loss)").arg(entry.effectiveName()).arg(entry.stats.lossPercent, 0, 'f', 1));
         }
         if (resolverHasLatencyOutliers(entry)) {
             latencyOutliers.push_back(QStringLiteral("%1 (max %2 ms)").arg(entry.effectiveName()).arg(entry.stats.maxMs, 0, 'f', 1));
@@ -2560,22 +2581,52 @@ void MainWindow::updateConclusions()
         }
     }
 
-    std::sort(finished.begin(), finished.end(), resultLessThan);
-    std::sort(reliableFinished.begin(), reliableFinished.end(), resultLessThan);
+    const ResultRanking ranking = rankResolverResults(finished);
+    finished = ranking.ordered;
+    for (const ResolverEntry& entry : finished) {
+        const ResultRankingMetrics metrics = resultRankingMetrics(entry, ranking.mode);
+        if (metrics.reliable) {
+            reliableFinished.push_back(entry);
+        } else if (metrics.lossPercent > 1.0) {
+            unreliable.push_back(QStringLiteral("%1 (%2% ranked-query loss)")
+                                     .arg(entry.effectiveName())
+                                     .arg(metrics.lossPercent, 0, 'f', 1));
+        }
+    }
 
     QStringList lines;
+    if (!finished.isEmpty()) {
+        lines << QStringLiteral("Ranking basis: %1.").arg(resultRankingBasis(ranking.mode));
+    }
     if (!reliableFinished.isEmpty()) {
         const ResolverEntry& recommended = reliableFinished.first();
-        lines << QStringLiteral("Fastest reliable resolver: %1, median %2 ms, p90 %3 ms, mean %4 ms.")
-                     .arg(recommended.effectiveName())
-                     .arg(recommended.stats.medianMs, 0, 'f', 1)
-                     .arg(recommended.stats.p90Ms, 0, 'f', 1)
-                     .arg(recommended.stats.meanMs, 0, 'f', 1);
+        const ResultRankingMetrics metrics = resultRankingMetrics(recommended, ranking.mode);
+        if (ranking.hasIndistinguishableLeaders()) {
+            QStringList leaders;
+            for (const ResolverEntry& entry : reliableFinished) {
+                if (!ranking.leaderIds.contains(entry.id)) {
+                    continue;
+                }
+                const ResultRankingMetrics leaderMetrics = resultRankingMetrics(entry, ranking.mode);
+                leaders << QStringLiteral("%1 (%2 ms)")
+                               .arg(entry.effectiveName())
+                               .arg(leaderMetrics.scoreMs, 0, 'f', 1);
+            }
+            lines << QStringLiteral("No single fastest resolver: %1 are indistinguishable within measurement variation. The %2 ms score gap is within the %3 ms variation/uncertainty margin.")
+                         .arg(leaders.join(QStringLiteral(", ")))
+                         .arg(ranking.leaderGapMs, 0, 'f', 2)
+                         .arg(ranking.leaderUncertaintyMs, 0, 'f', 2);
+        } else {
+            lines << QStringLiteral("Fastest reliable resolver: %1, ranking score %2 ms, ranking p90 %3 ms.")
+                         .arg(recommended.effectiveName())
+                         .arg(metrics.scoreMs, 0, 'f', 1)
+                         .arg(metrics.p90ScoreMs, 0, 'f', 1);
+        }
     } else if (!finished.isEmpty()) {
-        lines << QStringLiteral("No reliable resolver completed the benchmark; all finished resolvers had >1% loss.");
+        lines << QStringLiteral("No reliable resolver completed all measurements required by the ranking basis.");
     }
     if (hasStable) {
-        lines << QStringLiteral("Most stable resolver: %1, stddev %2 ms.").arg(stable.effectiveName()).arg(stable.stats.stddevMs, 0, 'f', 1);
+        lines << QStringLiteral("Most stable cached responses: %1, stddev %2 ms.").arg(stable.effectiveName()).arg(stable.stats.stddevMs, 0, 'f', 1);
     }
     if (!unreliable.isEmpty()) {
         lines << QStringLiteral("Resolvers with packet loss: %1.").arg(unreliable.join(QStringLiteral(", ")));
@@ -2588,11 +2639,19 @@ void MainWindow::updateConclusions()
     }
     if (hasSystem && system.status == ResolverStatus::Finished && !reliableFinished.isEmpty()) {
         const ResolverEntry& recommended = reliableFinished.first();
-        if (system.id == recommended.id) {
+        if (ranking.leaderIds.contains(system.id) && ranking.hasIndistinguishableLeaders()) {
+            lines << QStringLiteral("System DNS is among the leaders that are indistinguishable within measurement variation.");
+        } else if (system.id == recommended.id) {
             lines << QStringLiteral("System DNS is the fastest reliable measured resolver.");
         } else {
-            lines << QStringLiteral("System DNS is %1 ms slower than the fastest reliable alternative.")
-                         .arg(system.stats.medianMs - recommended.stats.medianMs, 0, 'f', 1);
+            const ResultRankingMetrics systemMetrics = resultRankingMetrics(system, ranking.mode);
+            const ResultRankingMetrics recommendedMetrics = resultRankingMetrics(recommended, ranking.mode);
+            if (systemMetrics.reliable) {
+                lines << QStringLiteral("System DNS ranking score is %1 ms slower than the leading reliable alternative.")
+                             .arg(systemMetrics.scoreMs - recommendedMetrics.scoreMs, 0, 'f', 1);
+            } else {
+                lines << QStringLiteral("System DNS was not eligible for recommendation because its ranked-query loss exceeded 1% or a required measurement had no successful response.");
+            }
         }
     } else if (hasSystem && system.status == ResolverStatus::Sidelined) {
         lines << QStringLiteral("System DNS was sidelined during warm-up; it did not answer at least 3 of 10 reachability probes.");
@@ -2603,12 +2662,12 @@ void MainWindow::updateConclusions()
         const int topCount = std::min(5, static_cast<int>(reliableFinished.size()));
         for (int i = 0; i < topCount; ++i) {
             const ResolverEntry& entry = reliableFinished.at(i);
-            top << QStringLiteral("%1. %2: median %3 ms, p90 %4 ms, mean %5 ms")
-                       .arg(i + 1)
+            const ResultRankingMetrics metrics = resultRankingMetrics(entry, ranking.mode);
+            top << QStringLiteral("%1. %2: score %3 ms, ranking p90 %4 ms")
+                       .arg(ranking.ranks.value(entry.id, i + 1))
                        .arg(entry.effectiveName())
-                       .arg(entry.stats.medianMs, 0, 'f', 1)
-                       .arg(entry.stats.p90Ms, 0, 'f', 1)
-                       .arg(entry.stats.meanMs, 0, 'f', 1);
+                       .arg(metrics.scoreMs, 0, 'f', 1)
+                       .arg(metrics.p90ScoreMs, 0, 'f', 1);
         }
         lines << QStringLiteral("Top reliable performers:\n%1").arg(top.join(QStringLiteral("\n")));
     }
@@ -2746,7 +2805,10 @@ void MainWindow::loadSettings()
     m_verboseLogToggle->setChecked(settings.value(QStringLiteral("log/verbose"), false).toBool());
     const QString savedDomains = settings.value(QStringLiteral("benchmark/testSites")).toString();
     if (!savedDomains.trimmed().isEmpty()) {
-        m_domainsEditor->setPlainText(savedDomains);
+        const QStringList parsedDomains = TestSites::parse(savedDomains);
+        if (!parsedDomains.isEmpty()) {
+            m_testSites = parsedDomains;
+        }
     }
     const int resultFilter = settings.value(QStringLiteral("results/filter"), static_cast<int>(ResultFilter::All)).toInt();
     const int resultFilterIndex = m_resultFilterCombo->findData(resultFilter);
@@ -2789,7 +2851,7 @@ void MainWindow::saveSettings()
     settings.setValue(QStringLiteral("protocols/doh"), m_dohToggle->isChecked());
     settings.setValue(QStringLiteral("protocols/dot"), m_dotToggle->isChecked());
     settings.setValue(QStringLiteral("log/verbose"), m_verboseLogToggle->isChecked());
-    settings.setValue(QStringLiteral("benchmark/testSites"), m_domainsEditor->toPlainText());
+    settings.setValue(QStringLiteral("benchmark/testSites"), TestSites::serialize(m_testSites));
     settings.setValue(QStringLiteral("results/filter"), m_resultFilterCombo->currentData().toInt());
     settings.setValue(QStringLiteral("resolvers/hiddenBuiltIns"), QStringList(m_hiddenBuiltInResolverIds.cbegin(), m_hiddenBuiltInResolverIds.cend()));
 
@@ -2830,21 +2892,8 @@ QStringList MainWindow::defaultDomains() const
 
 QStringList MainWindow::loadDomains() const
 {
-    QStringList domains;
-    const QStringList lines = m_domainsEditor->toPlainText().split(QLatin1Char('\n'));
-    for (QString line : lines) {
-        const int comment = line.indexOf(QLatin1Char('#'));
-        if (comment >= 0) {
-            line = line.left(comment);
-        }
-        line = line.trimmed();
-        if (!line.isEmpty()) {
-            domains.push_back(line);
-        }
-    }
-
-    if (domains.isEmpty()) {
+    if (m_testSites.isEmpty()) {
         return defaultDomains();
     }
-    return domains;
+    return m_testSites;
 }

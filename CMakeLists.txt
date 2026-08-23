@@ -22,8 +22,10 @@ qt_standard_project_setup()
 
 set(DNSBENCH_CORE_SOURCES
     src/model/ResolverModel.cpp
+    src/model/TestSites.cpp
     src/benchmark/DnsPacket.cpp
     src/benchmark/PassAggregation.cpp
+    src/benchmark/ResultRanking.cpp
     src/benchmark/Statistics.cpp
     src/export/ResultExporter.cpp
 )
@@ -51,6 +53,7 @@ set(DNSBENCH_APP_SOURCES
     src/ui/AddResolverDialog.cpp
     src/ui/MainWindow.cpp
     src/ui/ResultsTab.cpp
+    src/ui/TestSitesDialog.cpp
     src/ui/TimelineChart.cpp
     src/benchmark/BenchmarkController.cpp
     src/benchmark/DohResolver.cpp
@@ -134,6 +137,23 @@ add_test(NAME test_pass_aggregation COMMAND test_pass_aggregation)
 qt_add_executable(test_result_exporter tests/test_result_exporter.cpp)
 target_link_libraries(test_result_exporter PRIVATE dnsbench_core Qt6::Test)
 add_test(NAME test_result_exporter COMMAND test_result_exporter)
+
+qt_add_executable(test_result_ranking tests/test_result_ranking.cpp)
+target_link_libraries(test_result_ranking PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_result_ranking COMMAND test_result_ranking)
+
+qt_add_executable(test_test_sites tests/test_test_sites.cpp)
+target_link_libraries(test_test_sites PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_test_sites COMMAND test_test_sites)
+
+qt_add_executable(test_test_sites_dialog
+    tests/test_test_sites_dialog.cpp
+    src/ui/TestSitesDialog.cpp
+)
+target_include_directories(test_test_sites_dialog PRIVATE src)
+target_link_libraries(test_test_sites_dialog PRIVATE dnsbench_core Qt6::Widgets Qt6::Test)
+add_test(NAME test_test_sites_dialog COMMAND test_test_sites_dialog)
+set_tests_properties(test_test_sites_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     qt_add_executable(test_dns_detection

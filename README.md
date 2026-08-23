@@ -13,6 +13,8 @@ Qt6 desktop tool for benchmarking DNS resolvers across UDP IPv4/IPv6, DNS-over-H
 - Encrypted resolver connection warm-up and resolver sidelining before full benchmark runs.
 - Cached and uncached measurements in the same run. Uncached queries use unique random labels under the configured site list, and completed `NXDOMAIN` replies count as valid DNS responses.
 - Statistics: median, p90, mean, population stddev, min, max, and loss percent.
+- Transparent recommendations: cached runs rank by median with p90 as the tie-break; cached+uncached runs use a 50/50 median score and a 50/50 p90 tie-break.
+- Near-equal leaders are reported as indistinguishable within measurement variation using observed pass-to-pass spread, with sampling uncertainty used for single-pass runs.
 - Per-resolver timeline sparklines with expandable charts.
 - Bulk resolver import from CSV, TSV, Markdown, JSON, and plain text.
 - Test site import from Chromium-family browser history databases, including Chrome, Chromium, Brave, Edge, Vivaldi, and Opera profiles.
@@ -52,17 +54,16 @@ Use `--headless` for terminal output and automation. Resolver specifications use
   --samples 25 --delay 50 --domain-limit 20
 ```
 
-Add `--uncached` to measure unique random names after the cached pass, `--csv` for machine-readable output, or `--system-dns` to include detected system resolvers. `--verbose` prints sub-millisecond per-query timings and the negotiated HTTP version for DoH queries. Queries are intentionally scheduled one at a time across resolvers to avoid benchmark traffic affecting competing measurements.
+Add `--uncached` to measure unique random names after the cached pass, `--csv` for machine-readable output, or `--system-dns` to include detected system resolvers. Headless tables and CSV include the ranking score and its basis. `--verbose` prints sub-millisecond per-query timings and the negotiated HTTP version for DoH queries. Queries are intentionally scheduled one at a time across resolvers to avoid benchmark traffic affecting competing measurements.
 
 Exit statuses are `0` when at least one resolver produced a measured result, `1` when the benchmark completed without any measured result, and `2` for invalid command-line input.
 
 ## Test Sites
 
-The `Sites` menu controls the domains used for cached and uncached benchmark queries.
+The `Sites` menu controls the domains used for cached and uncached benchmark queries. Choose `Manage Test Sites...` to open a dedicated window where domains can be added or removed. Right-click a site to copy, remove, or open it in a browser; existing multi-selection is preserved for copying and removal. Changes are validated and saved when you choose `Save`.
 
 - `Import from Browser` reads recent Chromium-family browser history and replaces the site list with the top normalized domains.
 - Browser import defaults to the top 100 domains from the last 30 days, ranked by visit and typed counts.
-- `Save Test Sites` persists manual edits immediately.
 - `Reset Test Sites` restores the bundled list.
 
 Browser history is copied to a temporary SQLite file before reading, so normal locked browser profiles are handled without modifying the source database.

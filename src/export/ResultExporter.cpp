@@ -1,7 +1,8 @@
 #include "export/ResultExporter.h"
 
+#include "benchmark/ResultRanking.h"
+
 #include <QFile>
-#include <QHash>
 #include <QTextStream>
 
 #include <algorithm>
@@ -33,56 +34,12 @@ QString formatStat(const Statistics& stats, double value, bool requiresSuccessfu
     return QString::number(value, 'f', 1);
 }
 
-bool isReliable(const ResolverEntry& entry)
+QString verdictFor(const ResolverEntry& entry, const ResultRanking& ranking)
 {
-    return entry.stats.lossPercent <= 1.0;
-}
-
-bool resultLessThan(const ResolverEntry& left, const ResolverEntry& right)
-{
-    const bool leftReliable = isReliable(left);
-    const bool rightReliable = isReliable(right);
-    if (leftReliable != rightReliable) {
-        return leftReliable;
-    }
-    if (!leftReliable && left.stats.lossPercent != right.stats.lossPercent) {
-        return left.stats.lossPercent < right.stats.lossPercent;
-    }
-    if (left.stats.medianMs != right.stats.medianMs) {
-        return left.stats.medianMs < right.stats.medianMs;
-    }
-    if (left.uncachedStats.hasSamples() && right.uncachedStats.hasSamples()
-        && left.uncachedStats.medianMs != right.uncachedStats.medianMs) {
-        return left.uncachedStats.medianMs < right.uncachedStats.medianMs;
-    }
-    if (left.stats.p90Ms != right.stats.p90Ms) {
-        return left.stats.p90Ms < right.stats.p90Ms;
-    }
-    return left.stats.meanMs < right.stats.meanMs;
-}
-
-QHash<QString, int> ranksFor(const QList<ResolverEntry>& entries)
-{
-    QList<ResolverEntry> ranked;
-    for (const ResolverEntry& entry : entries) {
-        if (entry.status == ResolverStatus::Finished && entry.stats.hasSamples()) {
-            ranked.push_back(entry);
-        }
-    }
-
-    std::sort(ranked.begin(), ranked.end(), resultLessThan);
-
-    QHash<QString, int> ranks;
-    for (int i = 0; i < ranked.size(); ++i) {
-        ranks.insert(ranked.at(i).id, i + 1);
-    }
-    return ranks;
-}
-
-QString verdictFor(const ResolverEntry& entry, int rank)
-{
-    if (rank == 1 && entry.status == ResolverStatus::Finished && entry.stats.hasSamples() && entry.stats.lossPercent <= 1.0) {
-        return QStringLiteral("Fastest");
+    if (ranking.leaderIds.contains(entry.id)) {
+        return ranking.hasIndistinguishableLeaders()
+            ? QStringLiteral("Indistinguishable leader")
+            : QStringLiteral("Fastest");
     }
     return resolverVerdict(entry);
 }
@@ -100,7 +57,7 @@ bool includeInMarkdownTable(const ResolverEntry& entry)
     return entry.enabled && entry.status != ResolverStatus::Disabled;
 }
 
-QList<ResolverEntry> markdownEntriesFor(const QList<ResolverEntry>& entries)
+QList<ResolverEntry> markdownEntriesFor(const QList<ResolverEntry>& entries, const ResultRanking& ranking)
 {
     QList<ResolverEntry> result;
     for (const ResolverEntry& entry : entries) {
@@ -109,14 +66,18 @@ QList<ResolverEntry> markdownEntriesFor(const QList<ResolverEntry>& entries)
         }
     }
 
-    std::sort(result.begin(), result.end(), [](const ResolverEntry& left, const ResolverEntry& right) {
-        const bool leftMeasured = left.status == ResolverStatus::Finished && left.stats.hasSamples();
-        const bool rightMeasured = right.status == ResolverStatus::Finished && right.stats.hasSamples();
+    QHash<QString, int> order;
+    for (int i = 0; i < ranking.ordered.size(); ++i) {
+        order.insert(ranking.ordered.at(i).id, i);
+    }
+    std::sort(result.begin(), result.end(), [&order](const ResolverEntry& left, const ResolverEntry& right) {
+        const bool leftMeasured = order.contains(left.id);
+        const bool rightMeasured = order.contains(right.id);
         if (leftMeasured != rightMeasured) {
             return leftMeasured;
         }
         if (leftMeasured && rightMeasured) {
-            return resultLessThan(left, right);
+            return order.value(left.id) < order.value(right.id);
         }
         if (left.status != right.status) {
             return statusToString(left.status) < statusToString(right.status);
@@ -145,13 +106,17 @@ bool saveText(const QString& path, const QString& content, QString* error)
 
 QString ResultExporter::toCsv(const QList<ResolverEntry>& entries)
 {
-    const QHash<QString, int> ranks = ranksFor(entries);
+    const ResultRanking ranking = rankResolverResults(entries);
     QString out;
     QTextStream stream(&out);
-    stream << "Rank,Display Name,Address,Protocol,Cached Median (ms),Cached P90 (ms),Cached Mean (ms),Cached Stddev,Cached Min,Cached Max,Cached Loss (%),Uncached Median (ms),Uncached P90 (ms),Uncached Mean (ms),Uncached Stddev,Uncached Min,Uncached Max,Uncached Loss (%),DNSSEC,Status,Verdict\n";
+    stream << "Rank,Ranking Score (ms),Ranking P90 (ms),Ranking Basis,Display Name,Address,Protocol,Cached Median (ms),Cached P90 (ms),Cached Mean (ms),Cached Stddev,Cached Min,Cached Max,Cached Loss (%),Uncached Median (ms),Uncached P90 (ms),Uncached Mean (ms),Uncached Stddev,Uncached Min,Uncached Max,Uncached Loss (%),DNSSEC,Status,Verdict\n";
     for (const ResolverEntry& entry : entries) {
-        const int rank = ranks.value(entry.id, 0);
+        const int rank = ranking.ranks.value(entry.id, 0);
+        const ResultRankingMetrics metrics = resultRankingMetrics(entry, ranking.mode);
         stream << (rank > 0 ? QString::number(rank) : QString()) << ','
+               << (metrics.hasScore ? QString::number(metrics.scoreMs, 'f', 1) : QStringLiteral("-")) << ','
+               << (metrics.hasScore ? QString::number(metrics.p90ScoreMs, 'f', 1) : QStringLiteral("-")) << ','
+               << csvEscape(resultRankingBasis(ranking.mode)) << ','
                << csvEscape(entry.effectiveName()) << ','
                << csvEscape(entry.address) << ','
                << protocolToString(entry.protocol) << ','
@@ -171,23 +136,27 @@ QString ResultExporter::toCsv(const QList<ResolverEntry>& entries)
                << formatStat(entry.uncachedStats, entry.uncachedStats.lossPercent, false) << ','
                << csvEscape(dnssecFor(entry)) << ','
                << statusToString(entry.status) << ','
-               << csvEscape(verdictFor(entry, rank)) << '\n';
+               << csvEscape(verdictFor(entry, ranking)) << '\n';
     }
     return out;
 }
 
 QString ResultExporter::toTextTable(const QList<ResolverEntry>& entries)
 {
-    const QHash<QString, int> ranks = ranksFor(entries);
-    const QList<ResolverEntry> sortedEntries = markdownEntriesFor(entries);
+    const ResultRanking ranking = rankResolverResults(entries);
+    const QList<ResolverEntry> sortedEntries = markdownEntriesFor(entries, ranking);
     QString out;
     QTextStream stream(&out);
-    stream << "| Rank | Name | Address | Proto | Cached Median | Cached P90 | Cached Loss | Uncached Median | Uncached P90 | Uncached Loss | DNSSEC | Status | Verdict |\n";
-    stream << "|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---|\n";
+    stream << "| Rank | Score | Score P90 | Basis | Name | Address | Proto | Cached Median | Cached P90 | Cached Loss | Uncached Median | Uncached P90 | Uncached Loss | DNSSEC | Status | Verdict |\n";
+    stream << "|---:|---:|---:|---|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---|\n";
     for (const ResolverEntry& entry : sortedEntries) {
-        const int rank = ranks.value(entry.id, 0);
+        const int rank = ranking.ranks.value(entry.id, 0);
+        const ResultRankingMetrics metrics = resultRankingMetrics(entry, ranking.mode);
         stream << "| "
                << (rank > 0 ? QString::number(rank) : QStringLiteral("-")) << " | "
+               << (metrics.hasScore ? QString::number(metrics.scoreMs, 'f', 1) : QStringLiteral("-")) << " | "
+               << (metrics.hasScore ? QString::number(metrics.p90ScoreMs, 'f', 1) : QStringLiteral("-")) << " | "
+               << markdownEscape(resultRankingBasis(ranking.mode)) << " | "
                << markdownEscape(entry.effectiveName()) << " | "
                << markdownEscape(entry.address) << " | "
                << protocolToString(entry.protocol) << " | "
@@ -199,7 +168,7 @@ QString ResultExporter::toTextTable(const QList<ResolverEntry>& entries)
                << formatStat(entry.uncachedStats, entry.uncachedStats.lossPercent, false) << (entry.uncachedStats.totalCount > 0 ? "% | " : " | ")
                << markdownEscape(dnssecFor(entry)) << " | "
                << statusToString(entry.status) << " | "
-               << markdownEscape(verdictFor(entry, rank)) << " |\n";
+               << markdownEscape(verdictFor(entry, ranking)) << " |\n";
     }
     return out;
 }
