@@ -4,6 +4,7 @@
 #include "model/ResolverModel.h"
 
 #include <QHash>
+#include <QJsonObject>
 #include <QMainWindow>
 #include <QPoint>
 #include <QSet>
@@ -21,6 +22,9 @@ class QSpinBox;
 class QTableView;
 class QTimer;
 class ResultsTab;
+class InspectorWidget;
+class HistoryWidget;
+class QTabWidget;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -34,6 +38,13 @@ protected:
     void changeEvent(QEvent* event) override;
 
 private:
+    InspectorWidget* m_inspector = nullptr;
+    HistoryWidget* m_history = nullptr;
+    QTabWidget* m_workspaces = nullptr;
+    QJsonObject m_benchmarkSession;
+    bool m_runStopped = false;
+    void saveBenchmarkSession();
+    void openSession(const QJsonObject& session, bool repeat);
     ResolverModel m_model;
     QSortFilterProxyModel* m_proxy = nullptr;
     BenchmarkController m_controller;

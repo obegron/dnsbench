@@ -1,18 +1,25 @@
 # DNS Benchmark
 
-Qt6 desktop tool for benchmarking DNS resolvers across UDP IPv4/IPv6, DNS-over-HTTPS, and DNS-over-TLS.
+Qt6 desktop workbench for benchmarking DNS resolvers, inspecting DNS answers, and comparing saved testing sessions across UDP IPv4/IPv6, DNS-over-HTTPS, and DNS-over-TLS.
 
 ![DNS Benchmark desktop interface showing measured resolver latency, sparklines, and the benchmark result summary](docs/dnsbench-results.png)
 
 ## Features
+
+- **Benchmark, Inspect, and History** workspaces, with separate benchmark action and configuration rows.
+- Domain inspector for A, AAAA, CNAME, MX, TXT, NS, SOA, PTR, SRV, CAA, HTTPS/SVCB, DS, and DNSKEY queries.
+- Side-by-side resolver outcomes, answer comparison, record sections, TTLs, response flags, and Extended DNS Error diagnostics.
+- Automatic UDP-to-TCP fallback for truncated responses; inspection timing includes connection setup and fallback.
+- Local session history for inspections and benchmarks, with reopening, repeating, labels, notes, and before/after comparisons.
+- Portable JSON sessions and standalone HTML reports, including preserved inspection wire responses and benchmark sample outcomes.
 
 - Resolver table with protocol filters, pinned resolvers, progress, ETA, logs, and result summaries.
 - Built-in public resolver candidates from Cloudflare, Google, Quad9, OpenDNS, AdGuard, and Control D.
 - System DNS detection on Linux, macOS, and Windows.
 - UDP and DoT backends plus DoH over persistent libcurl HTTP/2 connections for comparable cross-protocol timings.
 - Encrypted resolver connection warm-up and resolver sidelining before full benchmark runs.
-- Cached and uncached measurements in the same run. Uncached queries use unique random labels under the configured site list, and completed `NXDOMAIN` replies count as valid DNS responses.
-- Statistics: median, p90, mean, population stddev, min, max, and loss percent.
+- Cached and random-name measurements in the same run. Random-name queries use unique labels under the configured site list, and completed `NXDOMAIN` replies count as valid DNS responses. Random names do not guarantee cache misses; resolvers can synthesize negative answers from cached DNSSEC records.
+- Statistics: median, p90, mean, population stddev, min, max, and failed-query percent. Failures include DNS errors, timeouts, malformed responses, and transport errors; the legacy CSV/CLI term `loss` is retained for compatibility.
 - Transparent recommendations: cached runs rank by median with p90 as the tie-break; cached+uncached runs use a 50/50 median score and a 50/50 p90 tie-break.
 - Near-equal leaders are reported as indistinguishable within measurement variation using observed pass-to-pass spread, with sampling uncertainty used for single-pass runs.
 - Per-resolver timeline sparklines with expandable charts.
@@ -20,6 +27,29 @@ Qt6 desktop tool for benchmarking DNS resolvers across UDP IPv4/IPv6, DNS-over-H
 - Test site import from Chromium-family browser history databases, including Chrome, Chromium, Brave, Edge, Vivaldi, and Opera profiles.
 - CSV and Markdown export/copy.
 - QSettings persistence for user resolvers, UI settings, and edited test site lists.
+
+## Inspect a Domain
+
+Open **Inspect**, enter a DNS name, choose a record type, and check the resolvers to query. The resolver list is shared with the benchmark catalog; **Add…** adds a custom endpoint. Queries run sequentially, and inspection cannot run concurrently with a benchmark.
+
+Select a result to view the answer, authority, and additional sections. The first complete DNS response is the comparison reference. Comparison ignores TTLs, record order, and DNS-name case; differing answers are observations, not correctness verdicts. Right-click records or press Ctrl+C to copy selected rows. PTR queries currently take a reverse DNS name (`in-addr.arpa` or `ip6.arpa`).
+
+The inspector distinguishes DNS responses such as `SERVFAIL`, `REFUSED`, and `NXDOMAIN` from timeouts, malformed messages, cancellation, and transport errors. AD means the resolver asserted authenticated data; the application does not independently validate DNSSEC signatures. Extended DNS Errors are shown as resolver-reported diagnostics.
+
+Common record values are decoded. HTTPS/SVCB records display their priority and target, with service parameters preserved as hexadecimal values; DS, DNSKEY, and other unsupported RDATA formats are preserved as generic hexadecimal DNS record data.
+
+## Save and Compare Sessions
+
+Completed GUI benchmarks and inspections are saved automatically in **History**. Stopped tests are marked partial; closing the application also preserves available partial results. Benchmark snapshots retain the settings used at the beginning of the run, resolver endpoints, aggregate statistics, pass samples, queried names, timestamps, and classified outcomes. Inspection snapshots also retain the DNS response packets. Repeating creates a new session with the saved settings; benchmark query order and random names are generated afresh.
+
+- **Open** restores a saved inspection or benchmark view without issuing queries.
+- **Repeat test** runs the saved workload and resolver selection again.
+- **Compare two** compares the chronologically older session against the newer one. Benchmark comparisons show latency and failure-rate changes; inspection comparisons show answer and response-code changes. Different settings and partial runs are called out. These comparisons do not perform statistical significance tests.
+- **Label / notes…** records context such as “VPN enabled” or “after router update”. Network/VPN state is not automatically detected or changed on replay.
+- **Export JSON…** and **Import…** transfer complete sessions. Imports create a separate local copy and do not run queries.
+- **Export report…** creates a standalone HTML report. **Delete…** removes selected local sessions after confirmation.
+
+History shows the local storage directory. Sessions use versioned JSON and atomic writes, with a 64 MiB limit per file. They include queried names, resolver addresses, and any notes, so review their contents before sharing. Existing CSV/Markdown summary exports and the headless interface remain available.
 
 ## Build
 

@@ -7,6 +7,9 @@
 #include "model/TestSites.h"
 #include "ui/AddResolverDialog.h"
 #include "ui/ResultsTab.h"
+#include "ui/InspectorWidget.h"
+#include "ui/HistoryWidget.h"
+#include "session/SessionStore.h"
 #include "ui/TestSitesDialog.h"
 #include "ui/TimelineChart.h"
 
@@ -1343,10 +1346,8 @@ void MainWindow::prepareForExit()
     }
     m_preparedForExit = true;
 
-    if (m_controller.isRunning()) {
-        disconnect(&m_controller, nullptr, this, nullptr);
-        m_controller.stop();
-    }
+    if (m_inspector) m_inspector->shutdown();
+    if (m_controller.isRunning()) stopBenchmark();
     saveSettings();
 }
 
@@ -1437,6 +1438,7 @@ void MainWindow::buildUi()
     m_proxy->setDynamicSortFilter(true);
 
     m_table = new QTableView(this);
+    m_table->setObjectName(QStringLiteral("benchmarkResults"));
     m_table->setModel(m_proxy);
     m_table->setSortingEnabled(true);
     m_table->sortByColumn(ResolverModel::MedianColumn, Qt::AscendingOrder);
@@ -1492,13 +1494,36 @@ void MainWindow::buildUi()
     splitter->addWidget(tabs);
     splitter->setStretchFactor(0, 4);
     splitter->setStretchFactor(1, 1);
-    setCentralWidget(splitter);
+    m_workspaces = new QTabWidget(this);
+    m_workspaces->setObjectName(QStringLiteral("workspaces"));
+    auto* benchmarkPage = new QWidget(m_workspaces);
+    auto* benchmarkLayout = new QVBoxLayout(benchmarkPage);
+    benchmarkLayout->setContentsMargins(0, 0, 0, 0);
+    benchmarkLayout->setSpacing(0);
+    m_workspaces->addTab(benchmarkPage, QStringLiteral("Benchmark"));
+    m_inspector = new InspectorWidget(m_workspaces);
+    m_history = new HistoryWidget(m_workspaces);
+    m_workspaces->addTab(m_inspector, QStringLiteral("Inspect"));
+    m_workspaces->addTab(m_history, QStringLiteral("History"));
+    setCentralWidget(m_workspaces);
+    connect(m_inspector, &InspectorWidget::addResolverRequested, this, [this]() {
+        addResolver();
+        m_inspector->setResolvers(m_model.entries());
+    });
+    connect(m_inspector, &InspectorWidget::sessionSaved, m_history, &HistoryWidget::refresh);
+    connect(m_inspector, &InspectorWidget::runningChanged, this, [this](bool running) { m_runButton->setEnabled(!running); });
+    connect(m_history, &HistoryWidget::openRequested, this, &MainWindow::openSession);
+    connect(m_workspaces, &QTabWidget::currentChanged, this, [this](int index) {
+        if (index == 2) m_history->refresh();
+    });
 
-    auto* toolbar = addToolBar(QStringLiteral("Benchmark"));
+    auto* toolbar = new QToolBar(QStringLiteral("Benchmark"), benchmarkPage);
+    benchmarkLayout->addWidget(toolbar);
     toolbar->setObjectName(QStringLiteral("benchmarkToolbar"));
     toolbar->setMovable(false);
     toolbar->setIconSize(QSize(16, 16));
     auto* runButton = new QPushButton(QStringLiteral("Start"), this);
+    runButton->setObjectName(QStringLiteral("benchmarkRun"));
     runButton->setMinimumWidth(80);
     connect(runButton, &QPushButton::clicked, this, [this]() {
         if (m_controller.isRunning()) {
@@ -1530,26 +1555,11 @@ void MainWindow::buildUi()
     sitesMenu->addAction(QStringLiteral("Import from Browser"), this, &MainWindow::importSitesFromBrowser);
     sitesMenu->addAction(QStringLiteral("Reset Test Sites"), this, &MainWindow::resetTestSites);
     addMenuButton(toolbar, QStringLiteral("Sites"), sitesMenu);
-    toolbar->addSeparator();
-
-    m_ipv4Toggle = new QCheckBox(QStringLiteral("IPv4"), this);
-    m_ipv6Toggle = new QCheckBox(QStringLiteral("IPv6"), this);
-    m_dohToggle = new QCheckBox(QStringLiteral("DoH"), this);
-    m_dotToggle = new QCheckBox(QStringLiteral("DoT"), this);
-    m_uncachedToggle = new QCheckBox(QStringLiteral("Uncached"), this);
-    m_uncachedToggle->setToolTip(QStringLiteral("Also run a second pass with random names under wildcard DNS zones."));
-    for (QCheckBox* box : {m_ipv4Toggle, m_ipv6Toggle, m_dohToggle, m_dotToggle, m_uncachedToggle}) {
-        if (box != m_uncachedToggle) {
-            box->setChecked(true);
-        }
-        toolbar->addWidget(box);
-    }
-    toolbar->addSeparator();
     toolbar->addWidget(new QLabel(QStringLiteral("Show"), this));
     m_resultFilterCombo = new QComboBox(this);
     m_resultFilterCombo->addItem(QStringLiteral("All results"), static_cast<int>(ResultFilter::All));
     m_resultFilterCombo->addItem(QStringLiteral("Reliable only"), static_cast<int>(ResultFilter::ReliableOnly));
-    m_resultFilterCombo->addItem(QStringLiteral("Loss / outliers"), static_cast<int>(ResultFilter::UnreliableOnly));
+    m_resultFilterCombo->addItem(QStringLiteral("Failures / outliers"), static_cast<int>(ResultFilter::UnreliableOnly));
     m_resultFilterCombo->addItem(QStringLiteral("No result"), static_cast<int>(ResultFilter::NoResultOnly));
     m_resultFilterCombo->setToolTip(QStringLiteral("Filter visible resolver rows by measured result quality."));
     m_resultFilterCombo->setMaximumWidth(140);
@@ -1561,8 +1571,28 @@ void MainWindow::buildUi()
     toolbar->addWidget(m_resultFilterCombo);
 
     toolbar->addSeparator();
+    toolbar = new QToolBar(QStringLiteral("Test settings"), benchmarkPage);
+    toolbar->setMovable(false);
+    toolbar->setObjectName(QStringLiteral("benchmarkSettingsToolbar"));
+    benchmarkLayout->addWidget(toolbar);
+    benchmarkLayout->addWidget(splitter, 1);
+
+    m_ipv4Toggle = new QCheckBox(QStringLiteral("UDP / IPv4"), this);
+    m_ipv6Toggle = new QCheckBox(QStringLiteral("UDP / IPv6"), this);
+    m_dohToggle = new QCheckBox(QStringLiteral("DoH"), this);
+    m_dotToggle = new QCheckBox(QStringLiteral("DoT"), this);
+    m_uncachedToggle = new QCheckBox(QStringLiteral("Random names"), this);
+    m_uncachedToggle->setToolTip(QStringLiteral("Query unique names under the site list. Negative answers may still be synthesized from cache; this does not guarantee uncached resolution."));
+    for (QCheckBox* box : {m_ipv4Toggle, m_ipv6Toggle, m_dohToggle, m_dotToggle, m_uncachedToggle}) {
+        if (box != m_uncachedToggle) {
+            box->setChecked(true);
+        }
+        toolbar->addWidget(box);
+    }
+    toolbar->addSeparator();
     toolbar->addWidget(new QLabel(QStringLiteral("Samples"), this));
     m_sampleSpin = new QSpinBox(this);
+    m_sampleSpin->setObjectName(QStringLiteral("benchmarkSamples"));
     m_sampleSpin->setRange(1, 25000);
     m_sampleSpin->setValue(250);
     m_sampleSpin->setMaximumWidth(88);
@@ -1578,7 +1608,7 @@ void MainWindow::buildUi()
     toolbar->addWidget(m_passSpin);
 
     toolbar->addSeparator();
-    toolbar->addWidget(new QLabel(QStringLiteral("Net"), this));
+    toolbar->addWidget(new QLabel(QStringLiteral("Pacing"), this));
     m_benchmarkProfileCombo = new QComboBox(this);
     m_benchmarkProfileCombo->addItem(QStringLiteral("Conservative"), static_cast<int>(BenchmarkProfile::Conservative));
     m_benchmarkProfileCombo->addItem(QStringLiteral("Home / Wi-Fi"), static_cast<int>(BenchmarkProfile::HomeWifi));
@@ -1592,6 +1622,7 @@ void MainWindow::buildUi()
     toolbar->addSeparator();
     toolbar->addWidget(new QLabel(QStringLiteral("Delay"), this));
     m_delaySpin = new QSpinBox(this);
+    m_delaySpin->setObjectName(QStringLiteral("benchmarkDelay"));
     m_delaySpin->setRange(0, 5000);
     m_delaySpin->setValue(settingsForProfile(BenchmarkProfile::WiredLan).delayMs);
     m_delaySpin->setSuffix(QStringLiteral(" ms"));
@@ -1652,6 +1683,7 @@ void MainWindow::finishStartup()
 {
     detectSystemDns();
     addBuiltInResolvers();
+    m_inspector->setResolvers(m_model.entries());
     m_table->resizeColumnsToContents();
     m_table->horizontalHeader()->setSectionResizeMode(ResolverModel::TimelineColumn, QHeaderView::Fixed);
     m_table->setColumnWidth(ResolverModel::TimelineColumn, 150);
@@ -1660,6 +1692,9 @@ void MainWindow::finishStartup()
 void MainWindow::finishBenchmarkRun()
 {
     applyRepeatedPassAggregates();
+    saveBenchmarkSession();
+    m_inspector->setBenchmarkRunning(false);
+    findChild<QToolBar*>(QStringLiteral("benchmarkSettingsToolbar"))->setEnabled(true);
     m_currentPass = 0;
     m_repeatRunEntries.clear();
     m_requestedPasses = 1;
@@ -1717,12 +1752,25 @@ void MainWindow::startBenchmarkPass(bool resetRuntimeState)
     appendLogLine(QStringLiteral("Starting benchmark%1.").arg(passText));
     m_controller.setVerboseLogging(m_verboseLogToggle->isChecked());
     const bool primeCache = m_requestedPasses <= 1 || m_currentPass <= 1;
-    m_controller.start(m_repeatRunEntries, m_sampleSpin->value(), m_delaySpin->value(), loadDomains(), primeCache, m_uncachedToggle->isChecked());
+    const QJsonObject config = m_benchmarkSession["config"].toObject();
+    QStringList domains;
+    for (const auto& v : config["domains"].toArray()) domains << v.toString();
+    m_controller.start(m_repeatRunEntries, config["samples"].toInt(), config["delayMs"].toInt(), domains, primeCache, config["randomNames"].toBool());
     updateRunAction();
 }
 
 void MainWindow::beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const QString& summary, const QString& logLine, bool resetAllRuntimeState)
 {
+    if (m_inspector->isRunning()) {
+        statusBar()->showMessage(QStringLiteral("Stop the inspection before starting a benchmark."), 5000);
+        return;
+    }
+    m_runStopped = false;
+    m_benchmarkSession = SessionStore::create(QStringLiteral("benchmark"), QStringLiteral("Benchmark · %1 resolvers").arg(runEntries.size()),
+        {{"samples", m_sampleSpin->value()}, {"passes", m_passSpin->value()}, {"delayMs", m_delaySpin->value()},
+         {"domains", QJsonArray::fromStringList(loadDomains())}, {"randomNames", m_uncachedToggle->isChecked()}});
+    m_inspector->setBenchmarkRunning(true);
+    findChild<QToolBar*>(QStringLiteral("benchmarkSettingsToolbar"))->setEnabled(false);
     m_modelFlushTimer->stop();
     m_pendingResolverUpdates.clear();
     m_pendingStatusUpdates.clear();
@@ -1810,6 +1858,7 @@ void MainWindow::addResolver()
         return;
     }
     m_model.addResolver(entry);
+    m_inspector->setResolvers(m_model.entries());
 }
 
 void MainWindow::importResolvers()
@@ -1856,6 +1905,7 @@ void MainWindow::importResolvers()
         m_model.addResolvers(toAdd);
     }
 
+    m_inspector->setResolvers(m_model.entries());
     appendLogLine(QStringLiteral("Imported %1 resolver(s) from %2. Skipped %3 invalid row(s), %4 duplicate(s).")
         .arg(toAdd.size())
         .arg(QFileInfo(path).fileName())
@@ -1939,9 +1989,10 @@ void MainWindow::startBenchmarkForResolvers(const QList<ResolverEntry>& entries)
 
 void MainWindow::stopBenchmark()
 {
+    m_runStopped = true;
+    while (!m_pendingResolverUpdates.isEmpty() || !m_pendingStatusUpdates.isEmpty()) flushPendingModelUpdates();
     const QList<ResolverEntry> stoppedEntries = m_repeatRunEntries;
     m_currentPass = 0;
-    m_repeatRunEntries.clear();
     m_pendingStatusUpdates.clear();
     m_pendingResolverUpdates.clear();
     m_modelFlushTimer->stop();
@@ -2284,6 +2335,22 @@ void MainWindow::showResolverDetailsForIndex(const QModelIndex& proxyIndex)
             stream << "Ranking note: tied for first within measurement variation\n";
         }
     }
+    QHash<QString, int> outcomes;
+    for (const auto& sample : entry.samples) {
+        const QString label = sample.outcome == QLatin1String("dns-response")
+            ? QStringLiteral("DNS response code %1").arg(sample.rcode) : sample.outcome;
+        if (!label.isEmpty()) ++outcomes[label];
+    }
+    for (const auto& sample : entry.uncachedSamples) {
+        const QString label = sample.outcome == QLatin1String("dns-response")
+            ? QStringLiteral("DNS response code %1").arg(sample.rcode) : sample.outcome;
+        if (!label.isEmpty()) ++outcomes[label];
+    }
+    if (!outcomes.isEmpty()) {
+        stream << "Recorded query outcomes (all phases)\n";
+        for (auto it = outcomes.cbegin(); it != outcomes.cend(); ++it) stream << "  " << it.key() << ": " << it.value() << '\n';
+        stream << '\n';
+    }
     stream << "DNSSEC AD: " << (entry.dnssecAuthenticatedDataSeen ? QStringLiteral("seen") : QStringLiteral("not seen")) << "\n\n";
 
     if (entry.stats.hasSamples()) {
@@ -2293,16 +2360,16 @@ void MainWindow::showResolverDetailsForIndex(const QModelIndex& proxyIndex)
         stream << "  Mean: " << QString::number(entry.stats.meanMs, 'f', 1) << " ms\n";
         stream << "  Stddev: " << QString::number(entry.stats.stddevMs, 'f', 1) << " ms\n";
         stream << "  Min/Max: " << QString::number(entry.stats.minMs, 'f', 1) << " / " << QString::number(entry.stats.maxMs, 'f', 1) << " ms\n";
-        stream << "  Loss: " << QString::number(entry.stats.lossPercent, 'f', 1) << "%\n\n";
+        stream << "  Failed queries: " << QString::number(entry.stats.lossPercent, 'f', 1) << "%\n\n";
     }
     if (entry.uncachedStats.totalCount > 0) {
-        stream << "Uncached stats\n";
+        stream << "Random-name stats (cache misses not guaranteed)\n";
         stream << "  Median: " << QString::number(entry.uncachedStats.medianMs, 'f', 1) << " ms\n";
         stream << "  P90: " << QString::number(entry.uncachedStats.p90Ms, 'f', 1) << " ms\n";
         stream << "  Mean: " << QString::number(entry.uncachedStats.meanMs, 'f', 1) << " ms\n";
         stream << "  Stddev: " << QString::number(entry.uncachedStats.stddevMs, 'f', 1) << " ms\n";
         stream << "  Min/Max: " << QString::number(entry.uncachedStats.minMs, 'f', 1) << " / " << QString::number(entry.uncachedStats.maxMs, 'f', 1) << " ms\n";
-        stream << "  Loss: " << QString::number(entry.uncachedStats.lossPercent, 'f', 1) << "%\n\n";
+        stream << "  Failed queries: " << QString::number(entry.uncachedStats.lossPercent, 'f', 1) << "%\n\n";
     }
 
     int failures = 0;
@@ -2588,7 +2655,7 @@ void MainWindow::updateConclusions()
         if (metrics.reliable) {
             reliableFinished.push_back(entry);
         } else if (metrics.lossPercent > 1.0) {
-            unreliable.push_back(QStringLiteral("%1 (%2% ranked-query loss)")
+            unreliable.push_back(QStringLiteral("%1 (%2% ranked-query failures)")
                                      .arg(entry.effectiveName())
                                      .arg(metrics.lossPercent, 0, 'f', 1));
         }
@@ -2629,10 +2696,10 @@ void MainWindow::updateConclusions()
         lines << QStringLiteral("Most stable cached responses: %1, stddev %2 ms.").arg(stable.effectiveName()).arg(stable.stats.stddevMs, 0, 'f', 1);
     }
     if (!unreliable.isEmpty()) {
-        lines << QStringLiteral("Resolvers with packet loss: %1.").arg(unreliable.join(QStringLiteral(", ")));
+        lines << QStringLiteral("Resolvers with failed queries: %1.").arg(unreliable.join(QStringLiteral(", ")));
     }
     if (!latencyOutliers.isEmpty()) {
-        lines << QStringLiteral("Resolvers with latency outliers but no packet loss: %1.").arg(latencyOutliers.join(QStringLiteral(", ")));
+        lines << QStringLiteral("Resolvers with latency outliers but no failed queries: %1.").arg(latencyOutliers.join(QStringLiteral(", ")));
     }
     if (!dnssecAdSeen.isEmpty()) {
         lines << QStringLiteral("DNSSEC AD bit observed from: %1.").arg(dnssecAdSeen.join(QStringLiteral(", ")));
@@ -2650,7 +2717,7 @@ void MainWindow::updateConclusions()
                 lines << QStringLiteral("System DNS ranking score is %1 ms slower than the leading reliable alternative.")
                              .arg(systemMetrics.scoreMs - recommendedMetrics.scoreMs, 0, 'f', 1);
             } else {
-                lines << QStringLiteral("System DNS was not eligible for recommendation because its ranked-query loss exceeded 1% or a required measurement had no successful response.");
+                lines << QStringLiteral("System DNS was not eligible for recommendation because its ranked-query failures exceeded 1% or a required measurement had no successful response.");
             }
         }
     } else if (hasSystem && system.status == ResolverStatus::Sidelined) {
@@ -2802,6 +2869,7 @@ void MainWindow::loadSettings()
     m_ipv6Toggle->setChecked(settings.value(QStringLiteral("protocols/ipv6"), true).toBool());
     m_dohToggle->setChecked(settings.value(QStringLiteral("protocols/doh"), true).toBool());
     m_dotToggle->setChecked(settings.value(QStringLiteral("protocols/dot"), true).toBool());
+    m_uncachedToggle->setChecked(settings.value(QStringLiteral("benchmark/randomNames"), false).toBool());
     m_verboseLogToggle->setChecked(settings.value(QStringLiteral("log/verbose"), false).toBool());
     const QString savedDomains = settings.value(QStringLiteral("benchmark/testSites")).toString();
     if (!savedDomains.trimmed().isEmpty()) {
@@ -2842,6 +2910,7 @@ void MainWindow::saveSettings()
 {
     QSettings settings;
     settings.setValue(QStringLiteral("window/geometry"), saveGeometry());
+    settings.setValue(QStringLiteral("benchmark/randomNames"), m_uncachedToggle->isChecked());
     settings.setValue(QStringLiteral("benchmark/sampleCount"), m_sampleSpin->value());
     settings.setValue(QStringLiteral("benchmark/passes"), m_passSpin->value());
     settings.setValue(QStringLiteral("benchmark/profile"), m_benchmarkProfileCombo->currentData().toInt());
@@ -2896,4 +2965,58 @@ QStringList MainWindow::loadDomains() const
         return defaultDomains();
     }
     return m_testSites;
+}
+
+void MainWindow::saveBenchmarkSession()
+{
+    if (m_benchmarkSession.isEmpty()) return;
+    QJsonArray results;
+    for (const ResolverEntry& entry : m_model.entries()) {
+        if (m_currentRunIds.contains(entry.id)) results.append(SessionStore::resolverToJson(entry));
+    }
+    m_benchmarkSession["results"] = results;
+    m_benchmarkSession["complete"] = !m_runStopped;
+    m_benchmarkSession["finishedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    QString error;
+    if (!SessionStore::save(m_benchmarkSession, &error)) appendLogLine(QStringLiteral("Could not save session: %1").arg(error));
+    else m_history->refresh();
+    m_benchmarkSession = {};
+}
+
+void MainWindow::openSession(const QJsonObject& session, bool repeat)
+{
+    if (m_controller.isRunning() || m_inspector->isRunning()) {
+        statusBar()->showMessage(QStringLiteral("Stop the active test before opening another session."), 5000);
+        return;
+    }
+    if (session["kind"] == "inspect") {
+        m_inspector->openSession(session);
+        m_workspaces->setCurrentWidget(m_inspector);
+        if (repeat) m_inspector->start();
+        return;
+    }
+    const auto config = session["config"].toObject();
+    m_sampleSpin->setValue(config["samples"].toInt(250));
+    m_passSpin->setValue(config["passes"].toInt(1));
+    m_delaySpin->setValue(config["delayMs"].toInt(50));
+    m_uncachedToggle->setChecked(config["randomNames"].toBool());
+    m_testSites.clear();
+    for (const auto& v : config["domains"].toArray()) m_testSites << v.toString();
+    m_model.resetRuntimeState();
+    m_currentRunIds.clear();
+    QList<ResolverEntry> entries;
+    for (const auto& v : session["results"].toArray()) {
+        auto entry = SessionStore::resolverFromJson(v.toObject());
+        entries << entry;
+        if (!m_model.find(entry.id)) m_model.addResolver(entry);
+        m_model.setResolverEnabled(entry.id, entry.enabled);
+        m_model.updateStats(entry.id, entry.stats, entry.status, entry.dnssecAuthenticatedDataSeen, entry.samples, entry.passSamples,
+            entry.uncachedStats, entry.uncachedSamples, entry.uncachedPassSamples);
+        m_currentRunIds.insert(entry.id);
+    }
+    if (auto* proxy = dynamic_cast<PinnedSortProxyModel*>(m_proxy)) proxy->setCombinedRanking(m_uncachedToggle->isChecked());
+    updateConclusions();
+    m_workspaces->setCurrentIndex(0);
+    statusBar()->showMessage(QStringLiteral("Opened session: %1 (%2)").arg(session["label"].toString(), session["startedAt"].toString()), 10000);
+    if (repeat) startBenchmarkForResolvers(entries);
 }

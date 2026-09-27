@@ -24,10 +24,12 @@ set(DNSBENCH_CORE_SOURCES
     src/model/ResolverModel.cpp
     src/model/TestSites.cpp
     src/benchmark/DnsPacket.cpp
+    src/benchmark/DnsMessage.cpp
     src/benchmark/PassAggregation.cpp
     src/benchmark/ResultRanking.cpp
     src/benchmark/Statistics.cpp
     src/export/ResultExporter.cpp
+    src/session/SessionStore.cpp
 )
 
 add_library(dnsbench_core STATIC ${DNSBENCH_CORE_SOURCES})
@@ -53,6 +55,8 @@ set(DNSBENCH_APP_SOURCES
     src/ui/AddResolverDialog.cpp
     src/ui/MainWindow.cpp
     src/ui/ResultsTab.cpp
+    src/ui/InspectorWidget.cpp
+    src/ui/HistoryWidget.cpp
     src/ui/TestSitesDialog.cpp
     src/ui/TimelineChart.cpp
     src/benchmark/BenchmarkController.cpp
@@ -189,3 +193,22 @@ target_link_libraries(test_headless_cli PRIVATE Qt6::Core Qt6::Test)
 target_compile_definitions(test_headless_cli PRIVATE DNSBENCH_EXECUTABLE="$<TARGET_FILE:dnsbench>")
 add_dependencies(test_headless_cli dnsbench)
 add_test(NAME test_headless_cli COMMAND test_headless_cli)
+
+qt_add_executable(test_dns_message tests/test_dns_message.cpp)
+target_link_libraries(test_dns_message PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_dns_message COMMAND test_dns_message)
+
+qt_add_executable(test_session_store tests/test_session_store.cpp)
+target_link_libraries(test_session_store PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_session_store COMMAND test_session_store)
+
+set(DNSBENCH_WORKBENCH_TEST_SOURCES ${DNSBENCH_APP_SOURCES})
+list(REMOVE_ITEM DNSBENCH_WORKBENCH_TEST_SOURCES src/main.cpp)
+qt_add_executable(test_workbench tests/test_workbench.cpp ${DNSBENCH_WORKBENCH_TEST_SOURCES})
+target_include_directories(test_workbench PRIVATE src)
+target_link_libraries(test_workbench PRIVATE dnsbench_core Qt6::Concurrent Qt6::Widgets Qt6::Charts Qt6::Sql Qt6::Test CURL::libcurl)
+if(WIN32)
+    target_link_libraries(test_workbench PRIVATE iphlpapi)
+endif()
+add_test(NAME test_workbench COMMAND test_workbench)
+set_tests_properties(test_workbench PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

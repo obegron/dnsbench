@@ -7,6 +7,7 @@
 #include <QHostAddress>
 #include <QTimer>
 #include <QUdpSocket>
+#include <QTcpSocket>
 
 class UdpResolver : public BaseResolver {
     Q_OBJECT
@@ -20,11 +21,18 @@ public:
     QString lastErrorString() const override;
     bool lastAuthenticatedDataBit() const override;
     void cancel() override;
+    QString lastQueryTransport() const override { return m_usingTcp ? QStringLiteral("UDP → TCP") : QStringLiteral("UDP"); }
+    void setTcpFallback(bool enabled) { m_tcpFallback = enabled; }
 
 private:
     ResolverEntry m_entry;
     int m_timeoutMs = 5000;
     QUdpSocket m_socket;
+    QTcpSocket m_tcp;
+    QByteArray m_tcpBuffer;
+    QByteArray m_request;
+    bool m_usingTcp = false;
+    bool m_tcpFallback = true;
     QTimer m_timeout;
     QueryCallback m_callback;
     QElapsedTimer m_elapsed;

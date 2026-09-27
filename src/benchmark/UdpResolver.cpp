@@ -6,6 +6,7 @@
 #include <QRandomGenerator>
 #include <QTimer>
 #include <QUdpSocket>
+#include <QtEndian>
 
 UdpResolver::UdpResolver(const ResolverEntry& entry, int timeoutMs, QObject* parent)
     : BaseResolver(parent)
@@ -15,6 +16,7 @@ UdpResolver::UdpResolver(const ResolverEntry& entry, int timeoutMs, QObject* par
     m_timeout.setSingleShot(true);
     m_timeout.setInterval(m_timeoutMs);
     connect(&m_timeout, &QTimer::timeout, this, [this]() {
+        m_outcome = QStringLiteral("timeout");
         m_lastError = QStringLiteral("timeout after %1 ms").arg(m_timeoutMs);
         finish(0, false);
     });
@@ -26,24 +28,50 @@ UdpResolver::UdpResolver(const ResolverEntry& entry, int timeoutMs, QObject* par
         }
     });
 
+    connect(&m_tcp, &QTcpSocket::connected, this, [this]() {
+        if (!m_queryInFlight) return;
+        QByteArray frame(2, '\0');
+        qToBigEndian<quint16>(m_request.size(), reinterpret_cast<uchar*>(frame.data()));
+        frame += m_request;
+        m_tcp.write(frame);
+    });
+    connect(&m_tcp, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError) {
+        if (!m_queryInFlight) return;
+        m_outcome = QStringLiteral("transport-error");
+        m_lastError = QStringLiteral("TCP fallback: %1").arg(m_tcp.errorString());
+        finish(0, false);
+    });
+    connect(&m_tcp, &QTcpSocket::readyRead, this, [this]() {
+        if (!m_queryInFlight) return;
+        m_tcpBuffer += m_tcp.readAll();
+        if (m_tcpBuffer.size() < 2) return;
+        const int length = qFromBigEndian<quint16>(reinterpret_cast<const uchar*>(m_tcpBuffer.constData()));
+        if (m_tcpBuffer.size() < length + 2) return;
+        const bool valid = acceptResponse(m_tcpBuffer.mid(2, length), m_transactionId, m_expectedDomain);
+        m_lastAuthenticatedDataBit = m_response.valid && (m_response.flags & 0x0020);
+        if (!valid) m_lastError = m_response.valid ? m_response.status() : m_response.error;
+        finish(m_elapsed.nsecsElapsed() / 1'000'000.0, valid);
+    });
     connect(&m_socket, &QUdpSocket::readyRead, this, [this]() {
         while (m_socket.hasPendingDatagrams()) {
-            QByteArray datagram;
-            datagram.resize(static_cast<int>(m_socket.pendingDatagramSize()));
-            m_socket.readDatagram(datagram.data(), datagram.size());
-            if (!DnsPacket::hasExpectedResponseId(datagram, m_transactionId)) {
+            QByteArray datagram(m_socket.pendingDatagramSize(), '\0');
+            QHostAddress sender;
+            quint16 port;
+            m_socket.readDatagram(datagram.data(), datagram.size(), &sender, &port);
+            if (!m_queryInFlight || m_usingTcp || sender != QHostAddress(m_entry.address) || port != m_entry.port
+                || !DnsPacket::hasExpectedResponseId(datagram, m_transactionId)) continue;
+            const bool valid = acceptResponse(datagram, m_transactionId, m_expectedDomain);
+            if (m_response.valid && (m_response.flags & 0x0200) && m_tcpFallback) {
+                m_usingTcp = true;
+                resetResponse();
+                m_tcp.connectToHost(m_entry.address, static_cast<quint16>(m_entry.port));
                 continue;
             }
-            if (!DnsPacket::isValidResponse(datagram, m_transactionId, m_expectedDomain, 1)) {
-                m_lastError = DnsPacket::isTruncatedResponse(datagram, m_transactionId)
-                    ? QStringLiteral("truncated UDP response for %1").arg(m_expectedDomain)
-                    : QStringLiteral("invalid DNS response for %1").arg(m_expectedDomain);
-                finish(0, false);
-                return;
-            }
-            m_lastAuthenticatedDataBit = DnsPacket::authenticatedDataBit(datagram);
-            finish(m_elapsed.nsecsElapsed() / 1'000'000.0, true);
-            return;
+            if (!valid) m_lastError = m_response.valid
+                ? ((m_response.flags & 0x0200) ? QStringLiteral("Truncated UDP response") : m_response.status())
+                : m_response.error;
+            m_lastAuthenticatedDataBit = m_response.valid && (m_response.flags & 0x0020);
+            finish(m_elapsed.nsecsElapsed() / 1'000'000.0, valid);
         }
     });
 }
@@ -76,11 +104,14 @@ void UdpResolver::query(const QString& domain, QueryCallback callback)
         return;
     }
 
+    resetResponse();
+    m_usingTcp = false;
+    m_tcpBuffer.clear();
     m_lastError.clear();
     m_lastAuthenticatedDataBit = false;
     m_transactionId = static_cast<quint16>(QRandomGenerator::global()->bounded(1, 0xffff));
     m_expectedDomain = domain;
-    const QByteArray queryPacket = DnsPacket::buildQuery(domain, m_transactionId, 1);
+    const QByteArray queryPacket = DnsPacket::buildQuery(domain, m_transactionId, m_queryType);
     const QHostAddress remote(m_entry.address);
 
     if (queryPacket.isEmpty()) {
@@ -104,6 +135,7 @@ void UdpResolver::query(const QString& domain, QueryCallback callback)
         m_socket.readDatagram(staleDatagram.data(), staleDatagram.size());
     }
 
+    m_request = queryPacket;
     m_callback = std::move(callback);
     m_queryInFlight = true;
     m_elapsed.restart();
@@ -119,6 +151,7 @@ void UdpResolver::query(const QString& domain, QueryCallback callback)
 
 void UdpResolver::cancel()
 {
+    m_outcome = QStringLiteral("cancelled");
     m_lastError = QStringLiteral("cancelled");
     finish(0, false);
 }
@@ -147,6 +180,7 @@ void UdpResolver::finish(double rttMs, bool success)
 
     m_timeout.stop();
     m_queryInFlight = false;
+    m_tcp.abort();
     QueryCallback callback = std::move(m_callback);
     m_callback = {};
     if (callback) {

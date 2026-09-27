@@ -102,7 +102,7 @@ QString resolverVerdict(const ResolverEntry& entry)
         return QStringLiteral("No result");
     }
     if (resolverHasLoss(entry)) {
-        return QStringLiteral("Packet loss");
+        return QStringLiteral("Failed queries");
     }
     if (resolverHasLatencyOutliers(entry)) {
         return QStringLiteral("Latency outliers");
@@ -205,9 +205,9 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
         if (entry.status == ResolverStatus::Finished && entry.stats.hasSamples()) {
             lines << QStringLiteral("Verdict: %1").arg(resolverVerdict(entry));
             if (resolverHasLoss(entry)) {
-                lines << QStringLiteral("Packet loss affects reliability.");
+                lines << QStringLiteral("Failed queries affect reliability. DNS errors and transport failures are included.");
             } else if (resolverHasLatencyOutliers(entry)) {
-                lines << QStringLiteral("No packet loss, but some samples were much slower than typical.");
+                lines << QStringLiteral("No failed queries, but some samples were much slower than typical.");
             }
         }
         return lines.join(QLatin1Char('\n'));
@@ -357,7 +357,7 @@ QVariant ResolverModel::headerData(int section, Qt::Orientation orientation, int
     case MaxColumn:
         return QStringLiteral("Max");
     case LossColumn:
-        return QStringLiteral("Loss (%)");
+        return QStringLiteral("Failed (%)");
     case TimelineColumn:
         return QStringLiteral("Timeline");
     case DnssecColumn:

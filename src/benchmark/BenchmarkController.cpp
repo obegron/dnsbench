@@ -5,6 +5,7 @@
 #include "benchmark/UdpResolver.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QMetaObject>
@@ -309,6 +310,7 @@ private:
                             .arg(earlyNoResponseLimit));
                     }
                 }
+                annotateSample(state.samplePoints.last(), state, domain);
                 postProgress(1);
                 postPartialResultIfNeeded(&state);
                 sleepBetweenQueries();
@@ -353,10 +355,19 @@ private:
                         ? QStringLiteral("Uncached timeout/failure for %1 via %2.").arg(domain, state.entry.effectiveName())
                         : QStringLiteral("Uncached failure for %1 via %2: %3.").arg(domain, state.entry.effectiveName(), error));
                 }
+                annotateSample(state.uncachedSamplePoints.last(), state, domain);
                 postProgress(1);
                 sleepBetweenQueries();
             }
         }
+    }
+
+    static void annotateSample(ResolverSamplePoint& sample, const ResolverState& state, const QString& domain)
+    {
+        sample.domain = domain;
+        sample.timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        sample.outcome = state.resolver->lastOutcome();
+        sample.rcode = state.resolver->lastResponse().valid ? state.resolver->lastResponse().rcode : -1;
     }
 
     bool isCancelled() const

@@ -189,12 +189,13 @@ QUrl DohResolver::endpoint() const
 
 void DohResolver::query(const QString& domain, QueryCallback callback)
 {
+    resetResponse();
     m_lastError.clear();
     m_lastQueryTransport.clear();
     m_lastAuthenticatedDataBit = false;
 
     const quint16 transactionId = static_cast<quint16>(QRandomGenerator::global()->bounded(1, 0xffff));
-    const QByteArray queryPacket = DnsPacket::buildQuery(domain, transactionId, 1);
+    const QByteArray queryPacket = DnsPacket::buildQuery(domain, transactionId, m_queryType);
     const QUrl url = endpoint();
     if (queryPacket.isEmpty()) {
         m_lastError = QStringLiteral("could not build DNS query for %1").arg(domain);
@@ -319,16 +320,18 @@ void DohResolver::finishQuery()
 
     bool success = false;
     if (m_cancelled.load(std::memory_order_relaxed)) {
+        m_outcome = QStringLiteral("cancelled");
         m_lastError = QStringLiteral("cancelled");
     } else if (result.code != CURLE_OK) {
+        m_outcome = result.code == CURLE_OPERATION_TIMEDOUT ? QStringLiteral("timeout") : QStringLiteral("transport-error");
         m_lastError = QStringLiteral("%1 (%2)%3")
             .arg(QString::fromLocal8Bit(result.error))
             .arg(static_cast<int>(result.code))
             .arg(resolutionHint(url.host()));
     } else if (result.statusCode < 200 || result.statusCode >= 300) {
         m_lastError = QStringLiteral("HTTP %1 from %2").arg(result.statusCode).arg(url.toString());
-    } else if (!DnsPacket::isValidResponse(result.payload, m_transactionId, m_domain, 1)) {
-        m_lastError = QStringLiteral("invalid DNS message response from %1: %2 bytes").arg(url.toString()).arg(result.payload.size());
+    } else if (!acceptResponse(result.payload, m_transactionId, m_domain)) {
+        m_lastError = m_response.valid ? m_response.status() : m_response.error;
     } else {
         m_lastAuthenticatedDataBit = DnsPacket::authenticatedDataBit(result.payload);
         success = true;

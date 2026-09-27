@@ -29,6 +29,10 @@ struct ResolverSamplePoint {
     bool success = false;
     QString errorString;
     int passIndex = 0;
+    QString domain;
+    QString timestamp;
+    QString outcome;
+    int rcode = -1;
 };
 
 struct ResolverEntry {
