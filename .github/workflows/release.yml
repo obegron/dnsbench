@@ -44,13 +44,17 @@ jobs:
           - arch: x86_64
             runner: macos-15-intel
           - arch: arm64
-            runner: macos-14
+            runner: macos-15
 
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
 
+      # Homebrew has no Intel bottles any more, so upgrading a tool the runner
+      # already has would build it from source.
       - name: Install dependencies
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
         run: brew install cmake ninja openssl@3 nlohmann-json
 
       - name: Install Qt
