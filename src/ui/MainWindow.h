@@ -12,6 +12,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QFrame;
 class QAction;
 class QLabel;
 class QPlainTextEdit;
@@ -23,6 +24,7 @@ class QTableView;
 class QTimer;
 class ResultsTab;
 class InspectorWidget;
+class ChecksWidget;
 class HistoryWidget;
 class QTabWidget;
 
@@ -39,12 +41,43 @@ protected:
 
 private:
     InspectorWidget* m_inspector = nullptr;
+    ChecksWidget* m_checks = nullptr;
     HistoryWidget* m_history = nullptr;
     QTabWidget* m_workspaces = nullptr;
     QJsonObject m_benchmarkSession;
-    bool m_runStopped = false;
     void saveBenchmarkSession();
     void openSession(const QJsonObject& session, bool repeat);
+    // A saved session is shown in place of the user's own list, which is set
+    // aside here and never modified or saved over by the session.
+    struct RunInfo {
+        QSet<QString> ids;
+        bool stopped = false;
+        int samples = 0;
+        int passes = 1;
+    };
+    RunInfo m_run;
+    bool m_viewingSession = false;
+    QList<ResolverEntry> m_ownEntries;
+    RunInfo m_ownRun;
+    QFrame* m_sessionBanner = nullptr;
+    QLabel* m_sessionLabel = nullptr;
+    void enterSessionView(const QList<ResolverEntry>& entries, const QString& message);
+    void leaveSessionView();
+    QList<ResolverEntry> ownEntries() const { return m_viewingSession ? m_ownEntries : m_model.entries(); }
+    QSet<QString> m_unselectedIds;
+    QSet<QString> m_pinnedIds;
+    QSet<QString> m_unpinnedIds;
+    QTimer* m_catalogTimer = nullptr;
+    QLabel* m_estimateLabel = nullptr;
+    void syncCatalog();
+    void updateEstimate();
+    void updateProtocolFilter();
+    void addShortcuts();
+    void copySelectedRows();
+    void showHeaderMenu(const QPoint& position);
+    QList<ResolverEntry> selectedForTest() const;
+    QJsonObject currentConfig() const;
+    ResolverEntry entryForIndex(const QModelIndex& proxyIndex) const;
     ResolverModel m_model;
     QSortFilterProxyModel* m_proxy = nullptr;
     BenchmarkController m_controller;
@@ -67,7 +100,6 @@ private:
     QPlainTextEdit* m_log = nullptr;
     QStringList m_testSites;
     QTimer* m_modelFlushTimer = nullptr;
-    QSet<QString> m_currentRunIds;
     QSet<QString> m_hiddenBuiltInResolverIds;
     struct PendingResolverUpdate {
         Statistics stats;
@@ -99,9 +131,8 @@ private:
     void addResolver();
     void importResolvers();
     void startBenchmark();
-    void startBenchmarkForResolver(const ResolverEntry& entry);
     void startBenchmarkForResolvers(const QList<ResolverEntry>& entries);
-    void beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const QString& summary, const QString& logLine, bool resetAllRuntimeState);
+    void beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const QJsonObject& config, bool resetAllRuntimeState);
     void startBenchmarkPass(bool resetRuntimeState);
     void finishBenchmarkRun();
     void applyRepeatedPassAggregates();

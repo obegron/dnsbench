@@ -25,12 +25,14 @@ public:
     virtual bool lastAuthenticatedDataBit() const { return false; }
     virtual void cancel() {}
     void setQueryType(quint16 type) { m_queryType = type; }
+    void setCheckingDisabled(bool disabled) { m_checkingDisabled = disabled; }
     const DnsPacket::Response& lastResponse() const { return m_response; }
     QByteArray lastResponsePacket() const { return m_responsePacket; }
     QString lastOutcome() const { return m_outcome; }
 
 protected:
     quint16 m_queryType = 1;
+    bool m_checkingDisabled = false;
     DnsPacket::Response m_response;
     QByteArray m_responsePacket;
     QString m_outcome = QStringLiteral("transport-error");

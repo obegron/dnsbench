@@ -1,80 +1,44 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Collect the programs, Qt plugins and every DLL they need into one directory.
+set -euo pipefail
 
-EXE_PATH=$1
-MINGW_BIN=$2
-MINGW_PLUGINS=$3
-DEST_DIR=$4
+if [[ $# -lt 4 ]]; then
+    echo "usage: $0 <mingw-bin> <qt-plugins> <destination> <executable>..." >&2
+    exit 2
+fi
 
-mkdir -p "$DEST_DIR"
+mingw_bin=$1
+qt_plugins=$2
+destination=$3
+shift 3
 
-# Copy main executable
-cp "$EXE_PATH" "$DEST_DIR/"
+mkdir -p "$destination"
+cp "$@" "$destination/"
 
-# List of DLLs to check for dependencies
-check_list=("$EXE_PATH")
-copied_dlls=()
+for plugin in \
+    platforms/qwindows.dll \
+    tls/qopensslbackend.dll tls/qschannelbackend.dll tls/qcertonlybackend.dll \
+    networkinformation/qnetworklistmanager.dll \
+    sqldrivers/qsqlite.dll \
+    imageformats/qico.dll; do
+    mkdir -p "$destination/$(dirname "$plugin")"
+    cp "$qt_plugins/$plugin" "$destination/$plugin"
+done
+# Loaded at run time, so not listed as a dependency.
+cp "$mingw_bin"/libssl-3-x64.dll "$mingw_bin"/libcrypto-3-x64.dll "$destination/"
 
-# Function to get dependencies of a DLL/EXE
-get_deps() {
-    x86_64-w64-mingw32-objdump -p "$1" | grep "DLL Name:" | awk '{print $3}'
-}
-
-# Recursively find and copy dependencies
-while [ ${#check_list[@]} -gt 0 ]; do
-    current="${check_list[0]}"
-    check_list=("${check_list[@]:1}")
-    
-    deps=$(get_deps "$current")
-    for dep in $deps; do
-        if [[ ! " ${copied_dlls[@]} " =~ " ${dep} " ]]; then
-            dep_path="$MINGW_BIN/$dep"
-            if [ -f "$dep_path" ]; then
-                cp "$dep_path" "$DEST_DIR/"
-                copied_dlls+=("$dep")
-                check_list+=("$dep_path")
-                echo "Copied dependency: $dep"
-            fi
+# Follow the dependencies of everything collected so far, including plugins.
+mapfile -t queue < <(find "$destination" -type f \( -name '*.dll' -o -name '*.exe' \))
+while [[ ${#queue[@]} -gt 0 ]]; do
+    current=${queue[0]}
+    queue=("${queue[@]:1}")
+    while read -r dependency; do
+        # Anything not in the MinGW directory is part of Windows.
+        if [[ ! -e $destination/$dependency && -f $mingw_bin/$dependency ]]; then
+            cp "$mingw_bin/$dependency" "$destination/"
+            queue+=("$destination/$dependency")
         fi
-    done
+    done < <(x86_64-w64-mingw32-objdump -p "$current" | awk '/DLL Name:/ { print $3 }')
 done
 
-# Copy Qt plugins
-mkdir -p "$DEST_DIR/platforms"
-cp "$MINGW_PLUGINS/platforms/qwindows.dll" "$DEST_DIR/platforms/"
-
-mkdir -p "$DEST_DIR/tls"
-cp "$MINGW_PLUGINS/tls/qopensslbackend.dll" "$DEST_DIR/tls/"
-cp "$MINGW_PLUGINS/tls/qschannelbackend.dll" "$DEST_DIR/tls/"
-cp "$MINGW_PLUGINS/tls/qcertonlybackend.dll" "$DEST_DIR/tls/"
-
-mkdir -p "$DEST_DIR/networkinformation"
-cp "$MINGW_PLUGINS/networkinformation/qnetworklistmanager.dll" "$DEST_DIR/networkinformation/"
-
-mkdir -p "$DEST_DIR/sqldrivers"
-cp "$MINGW_PLUGINS/sqldrivers/qsqlite.dll" "$DEST_DIR/sqldrivers/"
-
-# Image formats plugins
-mkdir -p "$DEST_DIR/imageformats"
-cp "$MINGW_PLUGINS/imageformats/qico.dll" "$DEST_DIR/imageformats/"
-cp "$MINGW_PLUGINS/imageformats/qgif.dll" "$DEST_DIR/imageformats/"
-cp "$MINGW_PLUGINS/imageformats/qjpeg.dll" "$DEST_DIR/imageformats/"
-
-# Explicitly copy OpenSSL DLLs (Qt loads them dynamically)
-cp "$MINGW_BIN/libssl-3-x64.dll" "$DEST_DIR/" || echo "Warning: libssl-3-x64.dll not found"
-cp "$MINGW_BIN/libcrypto-3-x64.dll" "$DEST_DIR/" || echo "Warning: libcrypto-3-x64.dll not found"
-
-# Also check dependencies of plugins
-for plugin in $(find "$DEST_DIR" -name "*.dll"); do
-    deps=$(get_deps "$plugin")
-    for dep in $deps; do
-        if [[ ! " ${copied_dlls[@]} " =~ " ${dep} " ]]; then
-            dep_path="$MINGW_BIN/$dep"
-            if [ -f "$dep_path" ]; then
-                cp "$dep_path" "$DEST_DIR/"
-                copied_dlls+=("$dep")
-                echo "Copied plugin dependency: $dep"
-            fi
-        fi
-    done
-done
+cp "$(dirname "${BASH_SOURCE[0]}")/../../LICENSE" "$destination/LICENSE.txt"

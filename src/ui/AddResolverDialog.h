@@ -5,7 +5,9 @@
 #include <QDialog>
 
 class QComboBox;
+class QLabel;
 class QLineEdit;
+class QPushButton;
 class QSpinBox;
 
 class AddResolverDialog : public QDialog {
@@ -21,7 +23,12 @@ private:
     QLineEdit* m_addressEdit = nullptr;
     QComboBox* m_protocolCombo = nullptr;
     QSpinBox* m_portSpin = nullptr;
+    QLabel* m_message = nullptr;
+    QPushButton* m_addButton = nullptr;
+    bool m_protocolChosen = false; // stop guessing once the user picks one
 
+    void addressEdited(const QString& text);
     void updateDefaultPort();
-    bool validate();
+    bool normalized(ResolverEntry* entry, QString* error) const;
+    void validate();
 };

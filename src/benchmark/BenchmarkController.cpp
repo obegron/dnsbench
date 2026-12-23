@@ -66,6 +66,12 @@ int resolverDomainOffset(const ResolverEntry& entry, int resolverIndex, int doma
     return static_cast<int>((hash + static_cast<uint>(resolverIndex)) % static_cast<uint>(domainCount));
 }
 
+// Fewer samples than domains: every resolver must still see the same domains.
+int activeDomainCount(int sampleCount, int domainCount)
+{
+    return std::min(sampleCount, domainCount);
+}
+
 int warmupQueryCount(const QList<ResolverEntry>& resolvers)
 {
     int count = 0;
@@ -188,14 +194,14 @@ private:
             state.resolver = createResolverForThread(state.entry, encryptedWarmupTimeoutMs);
 
             int successes = 0;
-            QString firstWarmupError;
+            QString lastWarmupError;
             for (int i = 0; i < warmupCount && !isCancelled(); ++i) {
                 double rttMs = 0.0;
                 QString error;
                 if (queryBlocking(state.resolver.get(), domainForSample(state, i), &rttMs, &error)) {
                     ++successes;
-                } else if (firstWarmupError.isEmpty()) {
-                    firstWarmupError = error;
+                } else {
+                    lastWarmupError = error;
                 }
                 postProgress(1);
                 sleepBetweenQueries();
@@ -211,8 +217,8 @@ private:
                     .arg(state.entry.effectiveName())
                     .arg(successes)
                     .arg(warmupCount);
-                if (!firstWarmupError.isEmpty()) {
-                    message += QStringLiteral(" Last error: %1.").arg(firstWarmupError);
+                if (!lastWarmupError.isEmpty()) {
+                    message += QStringLiteral(" Last error: %1.").arg(lastWarmupError);
                 }
                 postSummaryLog(message);
                 postProgress(primeQueryCount() + measuredQueryCount(), true);
@@ -357,6 +363,7 @@ private:
                 }
                 annotateSample(state.uncachedSamplePoints.last(), state, domain);
                 postProgress(1);
+                postPartialResultIfNeeded(&state);
                 sleepBetweenQueries();
             }
         }
@@ -523,27 +530,31 @@ private:
             }
             postSummaryLog(message);
         }
-        postResolverUpdate(state, status, m_sampleCount);
+        postResolverUpdate(state, status);
     }
 
     void postPartialResultIfNeeded(ResolverState* state)
     {
-        const int sampleCount = state->samplePoints.size();
+        const int sampleCount = state->samplePoints.size() + state->uncachedSamplePoints.size();
         if (sampleCount <= 0 || sampleCount == state->lastPostedSampleCount) {
             return;
         }
         if (sampleCount == 1 || sampleCount % partialResultSampleBatch == 0 || state->sidelined) {
             state->lastPostedSampleCount = sampleCount;
-            const int expectedTotal = state->sidelined ? m_sampleCount : sampleCount;
-            postResolverUpdate(*state, state->sidelined ? ResolverStatus::Sidelined : ResolverStatus::Running, expectedTotal);
+            postResolverUpdate(*state, state->sidelined ? ResolverStatus::Sidelined : ResolverStatus::Running);
         }
     }
 
-    void postResolverUpdate(const ResolverState& state, ResolverStatus status, int expectedTotal)
+    void postResolverUpdate(const ResolverState& state, ResolverStatus status)
     {
-        const Statistics stats = Statistics::fromSamples(state.rtts, expectedTotal);
-        const Statistics uncachedStats = m_includeUncached
-            ? Statistics::fromSamples(state.uncachedRtts, state.uncachedSamplePoints.isEmpty() ? 0 : expectedTotal)
+        // A running resolver is judged on the queries sent so far, a completed or
+        // sidelined one on every query it was meant to answer.
+        const bool running = status == ResolverStatus::Running;
+        const Statistics stats = Statistics::fromSamples(state.rtts,
+            running ? static_cast<int>(state.samplePoints.size()) : m_sampleCount);
+        const Statistics uncachedStats = m_includeUncached && !state.uncachedSamplePoints.isEmpty()
+            ? Statistics::fromSamples(state.uncachedRtts,
+                  running ? static_cast<int>(state.uncachedSamplePoints.size()) : m_sampleCount)
             : Statistics();
         post([id = state.entry.id, stats, status, dnssec = state.dnssecAuthenticatedDataSeen, samples = state.samplePoints, uncachedStats, uncachedSamples = state.uncachedSamplePoints](BenchmarkController* controller) {
             if (controller->m_running) {
@@ -599,16 +610,15 @@ void BenchmarkController::start(const QList<ResolverEntry>& resolvers, int sampl
     }
 
     std::shuffle(m_domains.begin(), m_domains.end(), std::mt19937(QRandomGenerator::global()->generate()));
+    // Resolvers start at different offsets. Without this cut, a short run would
+    // compare them on different domains, which skews random-name timings most.
+    m_domains.resize(activeDomainCount(m_sampleCount, m_domains.size()));
     std::shuffle(m_resolvers.begin(), m_resolvers.end(), std::mt19937(QRandomGenerator::global()->generate()));
 
     m_completed = 0;
     m_finishedResolvers = 0;
     m_lastProgressEmitMs = 0;
-    const int measuredQueryCount = m_resolvers.size() * m_sampleCount * (includeUncached ? 2 : 1);
-    const int primeQueryTotal = m_primeCache
-        ? m_resolvers.size() * std::min(m_sampleCount, static_cast<int>(m_domains.size()))
-        : 0;
-    m_total = measuredQueryCount + primeQueryTotal + warmupQueryCount(m_resolvers);
+    m_total = plannedQueryCount(m_resolvers, m_sampleCount, m_domains.size(), m_primeCache, includeUncached);
     m_running = true;
     m_cancelled = std::make_shared<std::atomic_bool>(false);
     m_elapsed.start();
@@ -643,6 +653,14 @@ void BenchmarkController::start(const QList<ResolverEntry>& resolvers, int sampl
         m_verboseLogging,
         summaryLogging,
         m_cancelled));
+}
+
+int BenchmarkController::plannedQueryCount(const QList<ResolverEntry>& resolvers, int sampleCount, int domainCount, bool primeCache, bool includeUncached)
+{
+    const int resolverCount = static_cast<int>(resolvers.size());
+    const int measured = resolverCount * sampleCount * (includeUncached ? 2 : 1);
+    const int primed = primeCache ? resolverCount * activeDomainCount(sampleCount, domainCount) : 0;
+    return measured + primed + warmupQueryCount(resolvers);
 }
 
 void BenchmarkController::stop()

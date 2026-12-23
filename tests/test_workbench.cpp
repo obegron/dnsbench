@@ -1,13 +1,16 @@
 #include "benchmark/UdpResolver.h"
 #include "model/ResolverModel.h"
 #include "session/SessionStore.h"
+#include "ui/ChecksWidget.h"
 #include "ui/HistoryWidget.h"
 #include "ui/InspectorWidget.h"
 #include "ui/MainWindow.h"
 #include <QApplication>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDir>
 #include <QJsonArray>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
@@ -240,6 +243,43 @@ private slots:
         QVERIFY(!session["complete"].toBool());
         QCOMPARE(session["results"].toArray()[0].toObject()["outcome"].toString(), "cancelled");
     }
+    void checksSaveReplayCancelAndClose()
+    {
+        FixtureDns fixture;
+        QVERIFY(fixture.bind());
+        ChecksWidget widget;
+        widget.resize(1200, 800);
+        widget.show();
+        widget.setResolvers({ fixture.entry() });
+        widget.findChild<QCheckBox*>("checkDnssec")->setChecked(false);
+        widget.findChild<QCheckBox*>("checkRebinding")->setChecked(false);
+        QSignalSpy saved(&widget, &ChecksWidget::sessionSaved);
+        widget.start();
+        QTRY_COMPARE(saved.count(), 1);
+        auto* results = widget.findChild<QTableWidget*>("checksResults");
+        QCOMPARE(results->item(0, 2)->text(), "Rewritten"); // Fixture synthesizes answers to nonexistent names.
+        const auto session = newest();
+        QCOMPARE(session["kind"].toString(), "checks");
+        QVERIFY(session["complete"].toBool());
+        QCOMPARE(session["results"].toArray()[0].toObject()["observations"].toArray().size(), 3);
+        widget.openSession(session);
+        QCOMPARE(results->item(0, 2)->text(), "Rewritten");
+        widget.start();
+        QTRY_COMPARE(saved.count(), 2);
+        QVERIFY(newest()["config"].toObject()["nonce"] != session["config"].toObject()["nonce"]);
+        fixture.drop = true;
+        widget.start();
+        widget.stop();
+        QTRY_COMPARE(saved.count(), 3);
+        QVERIFY(!newest()["complete"].toBool());
+        QCOMPARE(results->item(0, 2)->text(), "Inconclusive");
+        widget.openSession(session);
+        screenshot(widget, "checks");
+        widget.start();
+        widget.shutdown();
+        QVERIFY(!newest()["complete"].toBool());
+        QCOMPARE(newest()["results"].toArray()[0].toObject()["observations"].toArray()[0].toObject()["outcome"].toString(), "cancelled");
+    }
     void benchmarkHistoryAndReplay()
     {
         FixtureDns fixture;
@@ -277,9 +317,9 @@ private slots:
         history->openRequested(session, true);
         QTRY_COMPARE_WITH_TIMEOUT(files().size(), count + 2, 5000);
         auto* tabs = window.findChild<QTabWidget*>("workspaces");
-        QCOMPARE(tabs->count(), 3);
+        QCOMPARE(tabs->count(), 4);
         screenshot(window, "benchmark");
-        tabs->setCurrentIndex(2);
+        tabs->setCurrentWidget(history);
         QTest::qWait(20);
         screenshot(window, "history");
         auto* inspector = window.findChild<InspectorWidget*>();
@@ -292,6 +332,98 @@ private slots:
         inspector->stop();
         QTRY_VERIFY(!inspector->isRunning());
         QVERIFY(run->isEnabled());
+        auto* checks = window.findChild<ChecksWidget*>();
+        checks->setResolvers({ fixture.entry() });
+        checks->findChild<QTableWidget*>("checksResults")->item(0, 0)->setCheckState(Qt::Checked);
+        checks->start();
+        QVERIFY(!run->isEnabled());
+        QVERIFY(!inspector->findChild<QPushButton*>("inspectRun")->isEnabled());
+        checks->stop();
+        QTRY_VERIFY(!checks->isRunning());
+        QVERIFY(run->isEnabled());
+        QVERIFY(inspector->findChild<QPushButton*>("inspectRun")->isEnabled());
+        history->openRequested(newest(), false);
+        QCOMPARE(tabs->currentWidget(), checks);
+    }
+    void savedSessionLeavesSetupAlone()
+    {
+        FixtureDns fixture;
+        QVERIFY(fixture.bind());
+        MainWindow window;
+        window.show();
+        QTest::qWait(100);
+        auto* proxy = qobject_cast<QSortFilterProxyModel*>(window.findChild<QTableView*>("benchmarkResults")->model());
+        auto* model = qobject_cast<ResolverModel*>(proxy->sourceModel());
+        auto* samples = window.findChild<QSpinBox*>("benchmarkSamples");
+        samples->setValue(37);
+        const auto before = model->entries();
+        QVERIFY(before.size() > 1);
+
+        auto measured = fixture.entry();
+        measured.status = ResolverStatus::Finished;
+        auto session = SessionStore::create("benchmark", "Other machine",
+            { { "samples", 12 }, { "passes", 1 }, { "delayMs", 0 }, { "domains", QJsonArray { "example.org" } }, { "randomNames", false } });
+        session["results"] = QJsonArray { SessionStore::resolverToJson(measured) };
+        session["complete"] = true;
+        window.findChild<HistoryWidget*>()->openRequested(session, false);
+        QCOMPARE(model->entries().size(), 1);
+        QCOMPARE(samples->value(), 37);
+        auto* banner = window.findChild<QWidget*>("sessionBanner");
+        QVERIFY(banner->isVisible());
+
+        QTest::mouseClick(window.findChild<QPushButton*>("sessionBack"), Qt::LeftButton);
+        QVERIFY(!banner->isVisible());
+        const auto after = model->entries();
+        QCOMPARE(after.size(), before.size());
+        for (int i = 0; i < after.size(); ++i)
+            QCOMPARE(after[i].id, before[i].id);
+    }
+    void unselectedResolversAreSkippedAndRemembered()
+    {
+        QString id;
+        {
+            MainWindow window;
+            window.show();
+            QTest::qWait(100);
+            auto* proxy = qobject_cast<QSortFilterProxyModel*>(window.findChild<QTableView*>("benchmarkResults")->model());
+            auto* model = qobject_cast<ResolverModel*>(proxy->sourceModel());
+            auto* run = window.findChild<QPushButton*>("benchmarkRun");
+            const auto all = run->text();
+            id = model->entries().last().id;
+            QVERIFY(model->setData(model->index(model->rowCount() - 1, ResolverModel::TestColumn), Qt::Unchecked, Qt::CheckStateRole));
+            QVERIFY(run->text() != all);
+            window.close();
+        }
+        MainWindow window;
+        window.show();
+        QTest::qWait(100);
+        auto* proxy = qobject_cast<QSortFilterProxyModel*>(window.findChild<QTableView*>("benchmarkResults")->model());
+        const auto* entry = qobject_cast<ResolverModel*>(proxy->sourceModel())->find(id);
+        QVERIFY(entry);
+        QVERIFY(!entry->enabled);
+    }
+    void stoppingShowsPartialAnswer()
+    {
+        FixtureDns fixture;
+        QVERIFY(fixture.bind());
+        MainWindow window;
+        window.show();
+        QTest::qWait(100);
+        auto* proxy = qobject_cast<QSortFilterProxyModel*>(window.findChild<QTableView*>("benchmarkResults")->model());
+        auto* model = qobject_cast<ResolverModel*>(proxy->sourceModel());
+        model->clear();
+        model->addResolver(fixture.entry());
+        window.findChild<QSpinBox*>("benchmarkSamples")->setValue(1000);
+        window.findChild<QSpinBox*>("benchmarkDelay")->setValue(5);
+        const auto count = files().size();
+        QTest::mouseClick(window.findChild<QPushButton*>("benchmarkRun"), Qt::LeftButton);
+        QTRY_VERIFY_WITH_TIMEOUT(!model->entries()[0].samples.isEmpty() && model->entries()[0].samples.size() >= 20, 10000);
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_COMPARE_WITH_TIMEOUT(files().size(), count + 1, 5000);
+        const auto headline = window.findChild<QLabel*>("resultHeadline")->text();
+        QVERIFY2(headline.startsWith("Stopped early"), qPrintable(headline));
+        QVERIFY(headline.contains("Local fixture"));
+        QVERIFY(!newest()["complete"].toBool());
     }
 };
 int main(int argc, char** argv)

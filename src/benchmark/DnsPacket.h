@@ -31,7 +31,7 @@ struct Response {
 QString typeName(quint16 type);
 Response parseResponse(const QByteArray& packet, quint16 transactionId, const QString& expectedDomain, quint16 qtype);
 
-QByteArray buildQuery(const QString& domain, quint16 transactionId, quint16 qtype = 1);
+QByteArray buildQuery(const QString& domain, quint16 transactionId, quint16 qtype = 1, bool checkingDisabled = false);
 bool isValidResponse(const QByteArray& packet, quint16 transactionId);
 bool isValidResponse(const QByteArray& packet, quint16 transactionId, const QString& expectedDomain, quint16 qtype = 1);
 bool hasExpectedResponseId(const QByteArray& packet, quint16 transactionId);

@@ -14,6 +14,8 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
+#include <memory>
 
 namespace {
 
@@ -40,9 +42,9 @@ QChart* createTimelineChart(const ResolverEntry& entry, bool large, bool overlay
     if (!entry.uncachedSamples.isEmpty()) {
         if (entry.uncachedPassSamples.isEmpty()) {
             passes.push_back(entry.uncachedSamples);
-            passNames.push_back(QStringLiteral("Uncached"));
+            passNames.push_back(QStringLiteral("Random names"));
         } else {
-            appendPassNames(QStringLiteral("Uncached"), entry.uncachedPassSamples.size());
+            appendPassNames(QStringLiteral("Random names"), entry.uncachedPassSamples.size());
             for (const QVector<ResolverSamplePoint>& samples : entry.uncachedPassSamples) {
                 passes.push_back(samples);
             }
@@ -51,7 +53,7 @@ QChart* createTimelineChart(const ResolverEntry& entry, bool large, bool overlay
 
     QList<QLineSeries*> rttSeries;
     auto* lossSeries = new QScatterSeries(chart);
-    lossSeries->setName(QStringLiteral("Loss"));
+    lossSeries->setName(QStringLiteral("Failed"));
     lossSeries->setMarkerShape(QScatterSeries::MarkerShapeRectangle);
     lossSeries->setMarkerSize(large ? 9.0 : 7.0);
     lossSeries->setColor(QColor(205, 67, 54));
@@ -64,6 +66,18 @@ QChart* createTimelineChart(const ResolverEntry& entry, bool large, bool overlay
         QColor(147, 96, 216),
         QColor(36, 169, 181),
     };
+
+    // Resolvers on the local network often answer in well under a millisecond.
+    constexpr qreal floorMs = 0.01;
+    qreal minRtt = 1.0;
+    for (const QVector<ResolverSamplePoint>& samples : passes) {
+        for (const ResolverSamplePoint& sample : samples) {
+            if (sample.success) {
+                minRtt = std::min(minRtt, std::max(floorMs, sample.rttMs));
+            }
+        }
+    }
+    const qreal axisMinimum = std::pow(10.0, std::floor(std::log10(minRtt)));
 
     qreal maxRtt = 1.0;
     int maxSample = 1;
@@ -83,11 +97,11 @@ QChart* createTimelineChart(const ResolverEntry& entry, bool large, bool overlay
             const qreal x = sampleIndex;
             maxSample = std::max(maxSample, sampleIndex);
             if (sample.success) {
-                const qreal y = std::max(1.0, sample.rttMs);
+                const qreal y = std::max(floorMs, sample.rttMs);
                 series->append(x, y);
                 maxRtt = std::max(maxRtt, y);
             } else {
-                lossSeries->append(x, 1.0);
+                lossSeries->append(x, axisMinimum);
             }
         }
         if (!overlayPasses) {
@@ -111,7 +125,7 @@ QChart* createTimelineChart(const ResolverEntry& entry, bool large, bool overlay
     axisY->setTitleText(QStringLiteral("Response time"));
     axisY->setBase(10);
     axisY->setLabelFormat("%g ms");
-    axisY->setRange(1.0, std::max(10.0, maxRtt * 1.25));
+    axisY->setRange(axisMinimum, std::max(10.0, maxRtt * 1.25));
 
     chart->addAxis(axisX, Qt::AlignBottom);
     chart->addAxis(axisY, Qt::AlignLeft);
@@ -150,6 +164,8 @@ void openTimelineChartDialog(QWidget* parent, const ResolverEntry& entry)
     overlayToggle->setEnabled(entry.passSamples.size() > 1 || !entry.uncachedSamples.isEmpty());
     overlayToggle->setToolTip(QStringLiteral("Draw each pass against the same sample numbers instead of end-to-end."));
     QObject::connect(overlayToggle, &QCheckBox::toggled, chartView, [chartView, entry](bool checked) {
+        // setChart() hands the previous chart back to the caller.
+        const std::unique_ptr<QChart> previous(chartView->chart());
         chartView->setChart(createTimelineChart(entry, true, checked));
     });
 

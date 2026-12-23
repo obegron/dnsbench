@@ -111,7 +111,7 @@ void UdpResolver::query(const QString& domain, QueryCallback callback)
     m_lastAuthenticatedDataBit = false;
     m_transactionId = static_cast<quint16>(QRandomGenerator::global()->bounded(1, 0xffff));
     m_expectedDomain = domain;
-    const QByteArray queryPacket = DnsPacket::buildQuery(domain, m_transactionId, m_queryType);
+    const QByteArray queryPacket = DnsPacket::buildQuery(domain, m_transactionId, m_queryType, m_checkingDisabled);
     const QHostAddress remote(m_entry.address);
 
     if (queryPacket.isEmpty()) {

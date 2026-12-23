@@ -1,8 +1,10 @@
 #include "export/ResultExporter.h"
 
+#include "model/ResolverImport.h"
+
 #include "benchmark/ResultRanking.h"
 
-#include <QFile>
+#include <QSaveFile>
 #include <QTextStream>
 
 #include <algorithm>
@@ -11,7 +13,7 @@ namespace {
 
 QString csvEscape(QString value)
 {
-    if (value.contains(QLatin1Char('"')) || value.contains(QLatin1Char(',')) || value.contains(QLatin1Char('\n'))) {
+    if (value.contains(QLatin1Char('"')) || value.contains(QLatin1Char(',')) || value.contains(QLatin1Char('\n')) || value.contains(QLatin1Char('\r'))) {
         value.replace(QLatin1Char('"'), QStringLiteral("\"\""));
         return QStringLiteral("\"%1\"").arg(value);
     }
@@ -54,7 +56,8 @@ QString dnssecFor(const ResolverEntry& entry)
 
 bool includeInMarkdownTable(const ResolverEntry& entry)
 {
-    return entry.enabled && entry.status != ResolverStatus::Disabled;
+    // A result stays exportable after its resolver is unticked for the next run.
+    return entry.status != ResolverStatus::Disabled && (entry.enabled || entry.status != ResolverStatus::Idle);
 }
 
 QList<ResolverEntry> markdownEntriesFor(const QList<ResolverEntry>& entries, const ResultRanking& ranking)
@@ -89,16 +92,21 @@ QList<ResolverEntry> markdownEntriesFor(const QList<ResolverEntry>& entries, con
 
 bool saveText(const QString& path, const QString& content, QString* error)
 {
-    QFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
         if (error) {
             *error = file.errorString();
         }
         return false;
     }
 
-    QTextStream stream(&file);
-    stream << content;
+    const QByteArray bytes = content.toUtf8();
+    if (file.write(bytes) != bytes.size() || !file.commit()) {
+        if (error) {
+            *error = file.errorString();
+        }
+        return false;
+    }
     return true;
 }
 
@@ -109,7 +117,7 @@ QString ResultExporter::toCsv(const QList<ResolverEntry>& entries)
     const ResultRanking ranking = rankResolverResults(entries);
     QString out;
     QTextStream stream(&out);
-    stream << "Rank,Ranking Score (ms),Ranking P90 (ms),Ranking Basis,Display Name,Address,Protocol,Cached Median (ms),Cached P90 (ms),Cached Mean (ms),Cached Stddev,Cached Min,Cached Max,Cached Loss (%),Uncached Median (ms),Uncached P90 (ms),Uncached Mean (ms),Uncached Stddev,Uncached Min,Uncached Max,Uncached Loss (%),DNSSEC,Status,Verdict\n";
+    stream << "Rank,Ranking Score (ms),Ranking P90 (ms),Ranking Basis,Display Name,Address,Protocol,Cached Median (ms),Cached P90 (ms),Cached Mean (ms),Cached Stddev,Cached Min,Cached Max,Cached Loss (%),Uncached Median (ms),Uncached P90 (ms),Uncached Mean (ms),Uncached Stddev,Uncached Min,Uncached Max,Uncached Loss (%),DNSSEC,Status,Verdict,Port\n";
     for (const ResolverEntry& entry : entries) {
         const int rank = ranking.ranks.value(entry.id, 0);
         const ResultRankingMetrics metrics = resultRankingMetrics(entry, ranking.mode);
@@ -136,7 +144,8 @@ QString ResultExporter::toCsv(const QList<ResolverEntry>& entries)
                << formatStat(entry.uncachedStats, entry.uncachedStats.lossPercent, false) << ','
                << csvEscape(dnssecFor(entry)) << ','
                << statusToString(entry.status) << ','
-               << csvEscape(verdictFor(entry, ranking)) << '\n';
+               << csvEscape(verdictFor(entry, ranking)) << ','
+               << entry.port << '\n';
     }
     return out;
 }
@@ -158,7 +167,7 @@ QString ResultExporter::toTextTable(const QList<ResolverEntry>& entries)
                << (metrics.hasScore ? QString::number(metrics.p90ScoreMs, 'f', 1) : QStringLiteral("-")) << " | "
                << markdownEscape(resultRankingBasis(ranking.mode)) << " | "
                << markdownEscape(entry.effectiveName()) << " | "
-               << markdownEscape(entry.address) << " | "
+               << markdownEscape(ResolverImport::displayEndpoint(entry)) << " | "
                << protocolToString(entry.protocol) << " | "
                << formatStat(entry.stats, entry.stats.medianMs) << " | "
                << formatStat(entry.stats, entry.stats.p90Ms) << " | "

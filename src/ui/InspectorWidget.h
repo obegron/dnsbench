@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QJsonObject>
 #include <QPointer>
+#include <QSet>
 #include <QWidget>
 
 class BaseResolver;
@@ -34,6 +35,7 @@ signals:
 
 private:
     QLineEdit* m_domain;
+    QLineEdit* m_search;
     QComboBox* m_type;
     QSpinBox* m_timeout;
     QListWidget* m_resolvers;
@@ -45,6 +47,7 @@ private:
     QPushButton* m_add;
     QJsonObject m_session;
     QList<ResolverEntry> m_entries;
+    QList<ResolverEntry> m_sessionEntries; // resolvers an opened session adds to the catalog
     QList<ResolverEntry> m_queue;
     QPointer<BaseResolver> m_active;
     QElapsedTimer m_elapsed;
@@ -53,6 +56,7 @@ private:
     bool m_stopping = false;
     bool m_closing = false;
     bool m_benchmarkRunning = false;
+    void populate(const QList<ResolverEntry>& catalog, const QSet<QString>& checked);
     void queryNext();
     void finish();
     void render();

@@ -2,6 +2,7 @@
 #include "benchmark/DohResolver.h"
 #include "benchmark/DotResolver.h"
 #include "benchmark/UdpResolver.h"
+#include "model/ResolverImport.h"
 #include "session/SessionStore.h"
 #include <QAction>
 #include <QApplication>
@@ -11,12 +12,14 @@
 #include <QDateTime>
 #include <QFormLayout>
 #include <QHeaderView>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSpinBox>
 #include <QSplitter>
@@ -26,6 +29,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QtEndian>
+#include <algorithm>
 
 namespace {
 DnsPacket::Response parsed(const QJsonObject& row, const QJsonObject& config)
@@ -33,6 +37,23 @@ DnsPacket::Response parsed(const QJsonObject& row, const QJsonObject& config)
     const auto packet = QByteArray::fromBase64(row["packet"].toString().toLatin1());
     const auto id = packet.size() >= 2 ? qFromBigEndian<quint16>(reinterpret_cast<const uchar*>(packet.constData())) : 0;
     return DnsPacket::parseResponse(packet, id, config["domain"].toString(), config["queryType"].toInt(1));
+}
+// "1.2.3.4" -> "4.3.2.1.in-addr.arpa"; empty when the text is not an IP address.
+QString reverseName(const QString& text)
+{
+    QHostAddress address;
+    if (!text.contains(QRegularExpression("[.:]")) || !address.setAddress(text))
+        return { };
+    if (address.protocol() == QAbstractSocket::IPv4Protocol) {
+        auto parts = address.toString().split('.');
+        std::reverse(parts.begin(), parts.end());
+        return parts.join('.') + ".in-addr.arpa";
+    }
+    const auto bytes = address.toIPv6Address();
+    QString name;
+    for (int i = 15; i >= 0; --i)
+        name += QStringLiteral("%1.%2.").arg(bytes[i] & 15, 0, 16).arg(bytes[i] >> 4, 0, 16);
+    return name + "ip6.arpa";
 }
 QString outcomeText(const QJsonObject& row, const DnsPacket::Response& response)
 {
@@ -67,7 +88,7 @@ InspectorWidget::InspectorWidget(QWidget* parent)
     auto* query = new QHBoxLayout;
     m_domain = new QLineEdit(this);
     m_domain->setObjectName("inspectDomain");
-    m_domain->setPlaceholderText("example.com");
+    m_domain->setPlaceholderText(tr("example.com, a URL, or an IP address for PTR"));
     m_domain->setClearButtonEnabled(true);
     m_domain->setAccessibleName(tr("Domain name"));
     m_type = new QComboBox(this);
@@ -83,6 +104,7 @@ InspectorWidget::InspectorWidget(QWidget* parent)
     m_run = new QPushButton(tr("Inspect"), this);
     m_run->setObjectName("inspectRun");
     m_run->setMinimumWidth(100);
+    m_run->setToolTip(tr("Query the ticked resolvers (F5)"));
     query->addWidget(new QLabel(tr("Domain"), this));
     query->addWidget(m_domain, 1);
     query->addWidget(m_type);
@@ -95,10 +117,11 @@ InspectorWidget::InspectorWidget(QWidget* parent)
     auto* selectors = new QVBoxLayout(left);
     selectors->setContentsMargins(0, 0, 8, 0);
     selectors->addWidget(new QLabel(tr("Resolvers"), left));
-    auto* search = new QLineEdit(left);
-    search->setPlaceholderText(tr("Find resolver…"));
-    search->setClearButtonEnabled(true);
-    selectors->addWidget(search);
+    m_search = new QLineEdit(left);
+    m_search->setPlaceholderText(tr("Find resolver…"));
+    m_search->setAccessibleName(tr("Find resolver"));
+    m_search->setClearButtonEnabled(true);
+    selectors->addWidget(m_search);
     m_resolvers = new QListWidget(left);
     m_resolvers->setObjectName("inspectResolvers");
     m_resolvers->setMinimumWidth(220);
@@ -122,7 +145,7 @@ InspectorWidget::InspectorWidget(QWidget* parent)
     m_results->verticalHeader()->hide();
     m_results->setAlternatingRowColors(true);
     m_results->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    m_results->horizontalHeader()->setStretchLastSection(true);
+    m_results->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
     auto* details = new QWidget(right);
     auto* detailLayout = new QVBoxLayout(details);
     detailLayout->setContentsMargins(0, 6, 0, 0);
@@ -158,7 +181,7 @@ InspectorWidget::InspectorWidget(QWidget* parent)
             QApplication::clipboard()->setText(lines.join('\n'));
     });
     right->setStretchFactor(0, 1);
-    right->setStretchFactor(1, 2);
+    right->setStretchFactor(1, 1);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
     splitter->setSizes({ 260, 900 });
@@ -179,7 +202,7 @@ InspectorWidget::InspectorWidget(QWidget* parent)
     });
     connect(m_add, &QPushButton::clicked, this, &InspectorWidget::addResolverRequested);
     connect(m_results, &QTableWidget::itemSelectionChanged, this, &InspectorWidget::showResponse);
-    connect(search, &QLineEdit::textChanged, this, [this](const QString& text) {
+    connect(m_search, &QLineEdit::textChanged, this, [this](const QString& text) {
         for (int i = 0; i < m_resolvers->count(); ++i)
             m_resolvers->item(i)->setHidden(!m_resolvers->item(i)->text().contains(text, Qt::CaseInsensitive));
     });
@@ -225,7 +248,7 @@ void InspectorWidget::setBenchmarkRunning(bool running)
     m_benchmarkRunning = running;
     m_run->setEnabled(!running);
     if (running)
-        m_status->setText(tr("Benchmark running. Inspection is available when it finishes."));
+        m_status->setText(tr("Another test is running. Inspection is available when it finishes."));
     else if (!m_running)
         m_status->setText(tr("Ready. Sessions are saved locally in History."));
 }
@@ -234,33 +257,55 @@ void InspectorWidget::setResolvers(const QList<ResolverEntry>& entries)
     if (m_running)
         return;
     QSet<QString> checked;
-    bool fresh = m_entries.isEmpty();
+    if (m_entries.isEmpty()) {
+        int defaults = 0;
+        for (const auto& e : entries)
+            if (e.systemResolver || (e.protocol == ResolverProtocol::IPv4 && defaults++ < 2))
+                checked.insert(e.id);
+    }
     for (int i = 0; i < m_resolvers->count(); ++i)
         if (m_resolvers->item(i)->checkState() == Qt::Checked)
             checked.insert(m_resolvers->item(i)->data(Qt::UserRole).toString());
-    m_entries = entries;
+    populate(entries, checked);
+}
+void InspectorWidget::populate(const QList<ResolverEntry>& catalog, const QSet<QString>& checked)
+{
+    m_entries = catalog;
+    QSet<QString> known;
+    for (const auto& e : catalog)
+        known.insert(e.id);
+    for (const auto& e : m_sessionEntries)
+        if (!known.contains(e.id)) {
+            known.insert(e.id);
+            m_entries << e;
+        }
     m_resolvers->clear();
-    int defaults = 0;
-    for (const auto& e : entries) {
+    for (const auto& e : m_entries) {
         auto* item = new QListWidgetItem(
-            QStringLiteral("%1\n%2 · %3:%4").arg(e.effectiveName(), protocolToString(e.protocol), e.address).arg(e.port), m_resolvers);
+            QStringLiteral("%1\n%2 · %3").arg(e.effectiveName(), protocolToString(e.protocol), ResolverImport::displayEndpoint(e)), m_resolvers);
         item->setData(Qt::UserRole, e.id);
         item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        bool selected = fresh ? (e.systemResolver || (e.protocol == ResolverProtocol::IPv4 && defaults++ < 2)) : checked.contains(e.id);
-        item->setCheckState(selected ? Qt::Checked : Qt::Unchecked);
+        item->setCheckState(checked.contains(e.id) ? Qt::Checked : Qt::Unchecked);
+        item->setHidden(!item->text().contains(m_search->text(), Qt::CaseInsensitive));
     }
 }
 void InspectorWidget::start()
 {
     if (m_running || m_benchmarkRunning || m_closing)
         return;
+    const int type = m_type->currentData().toInt();
     QString domain = m_domain->text().trimmed();
-    if (domain.endsWith('.'))
+    // Accept what people actually paste: a URL, or an IP address for PTR.
+    if (domain.contains("://"))
+        domain = QUrl(domain).host();
+    if (const auto reverse = reverseName(domain); type == 12 && !reverse.isEmpty())
+        domain = reverse;
+    while (domain.endsWith('.'))
         domain.chop(1);
     domain = QString::fromLatin1(QUrl::toAce(domain)).toLower();
-    const int type = m_type->currentData().toInt();
-    if (DnsPacket::buildQuery(domain, 1, type).isEmpty()) {
-        m_status->setText(tr("Enter a valid DNS name. For PTR, enter an in-addr.arpa or ip6.arpa name."));
+    if (DnsPacket::buildQuery(domain, 1, type).isEmpty() || (type != 12 && !reverseName(domain).isEmpty())) {
+        m_status->setText(reverseName(domain).isEmpty() ? tr("Enter a domain name such as example.com. PTR also accepts an IP address.")
+                                                        : tr("That is an IP address. Choose the PTR type to look up its name."));
         m_domain->setFocus();
         return;
     }
@@ -386,10 +431,11 @@ void InspectorWidget::render()
         const auto row = rows[i].toObject();
         const auto response = parsed(row, config);
         const auto entry = SessionStore::resolverFromJson(row["resolver"].toObject());
-        int answers = 0;
+        // Show the data itself: a count does not reveal which resolver differs.
+        QStringList answers;
         for (const auto& r : response.records)
-            if (r.section == "Answer")
-                ++answers;
+            if (r.section == "Answer" && (r.type == config["queryType"].toInt(1) || r.type == 5))
+                answers << r.value;
         QString comparison = "—";
         if (response.valid && !(response.flags & 0x0200)) {
             if (!hasBaseline) {
@@ -397,10 +443,11 @@ void InspectorWidget::render()
                 hasBaseline = true;
                 comparison = tr("Reference answer");
             } else
-                comparison = response.answerKey() == baseline ? tr("Same as reference") : tr("Different answer");
+                comparison = response.answerKey() == baseline ? tr("Same as reference")
+                    : response.rcode != 0 ? tr("Different response (%1)").arg(response.status()) : tr("Different answer");
         }
         const QStringList cells { entry.effectiveName(), row["transport"].toString(), outcomeText(row, response),
-            QString::number(row["elapsedMs"].toDouble(), 'f', 3), response.valid ? QString::number(answers) : "—", comparison };
+            QString::number(row["elapsedMs"].toDouble(), 'f', 3), !response.valid ? "—" : (answers.isEmpty() ? tr("none") : answers.join(", ")), comparison };
         for (int col = 0; col < cells.size(); ++col) {
             auto* item = new QTableWidgetItem(cells[col]);
             item->setToolTip(col == 0 ? QStringLiteral("%1:%2").arg(entry.address).arg(entry.port) : cells[col]);
@@ -451,16 +498,19 @@ void InspectorWidget::openSession(const QJsonObject& session)
         m_type->addItem(DnsPacket::typeName(type), type);
     m_type->setCurrentIndex(m_type->findData(type));
     m_timeout->setValue(config["timeoutMs"].toInt(5000));
+    // Add the session's resolvers to the list instead of replacing the catalog.
     QList<ResolverEntry> entries;
     for (const auto& v : config["resolvers"].toArray())
         entries << SessionStore::resolverFromJson(v.toObject());
     if (entries.isEmpty())
         for (const auto& v : session["results"].toArray())
             entries << SessionStore::resolverFromJson(v.toObject()["resolver"].toObject());
-    setResolvers(entries);
-    for (int i = 0; i < m_resolvers->count(); ++i)
-        m_resolvers->item(i)->setCheckState(Qt::Checked);
+    m_sessionEntries = entries;
+    QSet<QString> selected;
+    for (const auto& e : entries)
+        selected.insert(e.id);
+    populate(m_entries, selected);
     render();
     m_status->setText(tr("Saved session: %1 · %2. Inspect repeats these settings as a new session.")
-            .arg(session["label"].toString(), session["startedAt"].toString()));
+            .arg(session["label"].toString(), SessionStore::displayTime(session)));
 }

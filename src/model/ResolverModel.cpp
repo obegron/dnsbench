@@ -2,7 +2,10 @@
 
 #include <QBrush>
 #include <QColor>
+#include <QFont>
+#include <QGuiApplication>
 #include <QLocale>
+#include <QPalette>
 #include <QSet>
 #include <QStringList>
 
@@ -92,8 +95,14 @@ QString statusToString(ResolverStatus status)
 
 QString resolverVerdict(const ResolverEntry& entry)
 {
-    if (!entry.enabled || entry.status == ResolverStatus::Disabled) {
-        return statusToString(ResolverStatus::Disabled);
+    if (entry.status == ResolverStatus::Disabled || (!entry.enabled && entry.status == ResolverStatus::Idle)) {
+        return QStringLiteral("Not selected");
+    }
+    if (entry.status == ResolverStatus::Idle) {
+        return QStringLiteral("Ready");
+    }
+    if (entry.status == ResolverStatus::Sidelined) {
+        return QStringLiteral("No response");
     }
     if (entry.status != ResolverStatus::Finished) {
         return statusToString(entry.status);
@@ -184,12 +193,22 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
     const ResolverEntry& entry = m_entries.at(index.row());
     const auto column = static_cast<Column>(index.column());
 
-    if (role == Qt::CheckStateRole && column == PinColumn) {
-        return entry.pinned ? Qt::Checked : Qt::Unchecked;
+    if (role == Qt::CheckStateRole && column == TestColumn) {
+        return entry.enabled ? Qt::Checked : Qt::Unchecked;
     }
 
-    if (role == Qt::ToolTipRole && column == PinColumn) {
-        return QStringLiteral("Pin keeps this resolver at the top while sorting. It does not control benchmark selection.");
+    if (role == Qt::AccessibleTextRole && column == TestColumn) {
+        return QStringLiteral("Test %1").arg(entry.effectiveName());
+    }
+
+    if (role == PinnedRole) {
+        return entry.pinned;
+    }
+
+    if (role == Qt::FontRole && column == DisplayNameColumn && entry.pinned) {
+        QFont font;
+        font.setBold(true);
+        return font;
     }
     if (role == Qt::ToolTipRole) {
         QStringList lines;
@@ -201,6 +220,9 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
         lines << QStringLiteral("Address: %1").arg(entry.address);
         if (!entry.resolverNotes.isEmpty()) {
             lines << entry.resolverNotes;
+        }
+        if (entry.pinned) {
+            lines << QStringLiteral("Kept at the top (right-click to change).");
         }
         if (entry.status == ResolverStatus::Finished && entry.stats.hasSamples()) {
             lines << QStringLiteral("Verdict: %1").arg(resolverVerdict(entry));
@@ -214,12 +236,13 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
     }
 
     if (role == Qt::ForegroundRole) {
-        if (!entry.enabled || entry.status == ResolverStatus::Disabled) {
-            return QBrush(QColor(130, 130, 130));
+        if (entry.status == ResolverStatus::Disabled || (!entry.enabled && entry.status == ResolverStatus::Idle)) {
+            return QBrush(QGuiApplication::palette().color(QPalette::PlaceholderText));
         }
         if (column == DnssecColumn
             && entry.dnssecAuthenticatedDataSeen) {
-            return QBrush(QColor(25, 120, 55));
+            const bool dark = QGuiApplication::palette().color(QPalette::Base).lightness() < 128;
+            return QBrush(dark ? QColor(110, 205, 140) : QColor(25, 120, 55));
         }
     }
 
@@ -255,8 +278,8 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
 
     if (role == Qt::UserRole) {
         switch (column) {
-        case PinColumn:
-            return entry.pinned;
+        case TestColumn:
+            return entry.enabled;
         case ProtocolColumn:
             return static_cast<int>(entry.protocol);
         case MedianColumn:
@@ -278,7 +301,7 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
         case DnssecColumn:
             return entry.dnssecAuthenticatedDataSeen ? 1 : 0;
         case StatusColumn:
-            return static_cast<int>(entry.enabled ? entry.status : ResolverStatus::Disabled);
+            return static_cast<int>(entry.status);
         default:
             break;
         }
@@ -289,7 +312,7 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
     }
 
     switch (column) {
-    case PinColumn:
+    case TestColumn:
         return QString();
     case DisplayNameColumn:
         return entry.effectiveName();
@@ -331,15 +354,36 @@ QVariant ResolverModel::data(const QModelIndex& index, int role) const
 
 QVariant ResolverModel::headerData(int section, Qt::Orientation orientation, int role) const
 {
+    if (orientation == Qt::Horizontal && role == Qt::ToolTipRole) {
+        const QString pair = hasUncachedResults() ? QStringLiteral(" Shown as cached / random names.") : QString();
+        switch (static_cast<Column>(section)) {
+        case TestColumn:
+            return QStringLiteral("Ticked resolvers are included when you press Start.");
+        case MedianColumn:
+            return QStringLiteral("The typical response time: half of the answers were faster.") + pair;
+        case P90Column:
+            return QStringLiteral("90% of the answers were at least this fast. Shows how bad the slow ones are.") + pair;
+        case LossColumn:
+            return QStringLiteral("Queries with a DNS error, timeout or connection failure.") + pair;
+        case DnssecColumn:
+            return QStringLiteral("Whether the resolver reported DNSSEC-authenticated data (AD). Use Checks to test validation.");
+        case TimelineColumn:
+            return QStringLiteral("Response time of each query. Click a cell for the full chart.");
+        case StddevColumn:
+            return QStringLiteral("Standard deviation: how much response times vary.") + pair;
+        default:
+            return {};
+        }
+    }
     if (orientation != Qt::Horizontal || role != Qt::DisplayRole) {
         return QAbstractTableModel::headerData(section, orientation, role);
     }
 
     switch (static_cast<Column>(section)) {
-    case PinColumn:
-        return QStringLiteral("Pin");
+    case TestColumn:
+        return QStringLiteral("Test");
     case DisplayNameColumn:
-        return QStringLiteral("Display Name");
+        return QStringLiteral("Name");
     case AddressColumn:
         return QStringLiteral("Address");
     case ProtocolColumn:
@@ -377,7 +421,7 @@ Qt::ItemFlags ResolverModel::flags(const QModelIndex& index) const
     }
 
     Qt::ItemFlags result = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
-    if (index.column() == PinColumn) {
+    if (index.column() == TestColumn) {
         result |= Qt::ItemIsUserCheckable;
     }
     return result;
@@ -390,9 +434,9 @@ bool ResolverModel::setData(const QModelIndex& index, const QVariant& value, int
     }
 
     ResolverEntry& entry = m_entries[index.row()];
-    if (index.column() == PinColumn && role == Qt::CheckStateRole) {
-        entry.pinned = value.toInt() == Qt::Checked;
-        emit dataChanged(index, index, {Qt::CheckStateRole, Qt::DisplayRole, Qt::UserRole});
+    if (index.column() == TestColumn && role == Qt::CheckStateRole) {
+        entry.enabled = value.toInt() == Qt::Checked;
+        emit dataChanged(this->index(index.row(), 0), this->index(index.row(), ColumnCount - 1));
         emit resolverChanged(entry);
         return true;
     }
@@ -483,7 +527,7 @@ void ResolverModel::updateStats(const QString& id, const Statistics& stats, Reso
     m_entries[row].uncachedStats = uncachedStats;
     m_entries[row].uncachedSamples = uncachedSamples;
     m_entries[row].uncachedPassSamples = uncachedPassSamples;
-    emit dataChanged(index(row, MedianColumn), index(row, StatusColumn),
+    emit dataChanged(index(row, 0), index(row, ColumnCount - 1),
         {Qt::DisplayRole, Qt::UserRole, Qt::ForegroundRole, HasSamplesRole, HasUncachedSamplesRole, UncachedValueRole});
     emit resolverChanged(m_entries[row]);
 }
@@ -513,22 +557,32 @@ void ResolverModel::setResolverEnabled(const QString& id, bool enabled)
     emit resolverChanged(m_entries[row]);
 }
 
-void ResolverModel::setProtocolEnabled(ResolverProtocol protocol, bool enabled)
+void ResolverModel::setAllEnabled(bool enabled)
 {
-    bool changed = false;
-    for (int row = 0; row < m_entries.size(); ++row) {
-        if (m_entries[row].protocol != protocol) {
-            continue;
-        }
-        if (m_entries[row].enabled == enabled) {
-            continue;
-        }
-        m_entries[row].enabled = enabled;
-        changed = true;
+    if (m_entries.isEmpty()) {
+        return;
     }
-    if (changed && !m_entries.isEmpty()) {
-        emit dataChanged(index(0, 0), index(m_entries.size() - 1, ColumnCount - 1));
+    for (ResolverEntry& entry : m_entries) {
+        entry.enabled = enabled;
     }
+    emit dataChanged(index(0, 0), index(m_entries.size() - 1, ColumnCount - 1));
+}
+
+void ResolverModel::setPinned(const QString& id, bool pinned)
+{
+    const int row = rowForId(id);
+    if (row < 0) {
+        return;
+    }
+    m_entries[row].pinned = pinned;
+    emit dataChanged(index(row, 0), index(row, ColumnCount - 1));
+}
+
+bool ResolverModel::hasUncachedResults() const
+{
+    return std::any_of(m_entries.cbegin(), m_entries.cend(), [](const ResolverEntry& entry) {
+        return entry.uncachedStats.totalCount > 0;
+    });
 }
 
 void ResolverModel::resetRuntimeState()
@@ -565,24 +619,13 @@ void ResolverModel::resetRuntimeState(const QString& id)
     m_entries[row].uncachedStats = {};
     m_entries[row].uncachedSamples.clear();
     m_entries[row].uncachedPassSamples.clear();
-    emit dataChanged(index(row, 0), index(row, StatusColumn));
+    emit dataChanged(index(row, 0), index(row, ColumnCount - 1));
     emit resolverChanged(m_entries[row]);
 }
 
 QList<ResolverEntry> ResolverModel::entries() const
 {
     return m_entries;
-}
-
-QList<ResolverEntry> ResolverModel::enabledEntries() const
-{
-    QList<ResolverEntry> result;
-    for (const ResolverEntry& entry : m_entries) {
-        if (entry.enabled) {
-            result.push_back(entry);
-        }
-    }
-    return result;
 }
 
 ResolverEntry* ResolverModel::findMutable(const QString& id)

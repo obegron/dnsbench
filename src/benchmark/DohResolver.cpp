@@ -1,7 +1,9 @@
 #include "benchmark/DohResolver.h"
 
 #include "benchmark/DnsPacket.h"
+#include "model/ResolverImport.h"
 
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QHostInfo>
 #include <QRandomGenerator>
@@ -79,6 +81,39 @@ QString transportName(long version)
     default:
         return QStringLiteral("HTTP/unknown");
     }
+}
+
+// libcurl has the CA path of its build machine compiled in. Release bundles run
+// elsewhere, where that file may not exist and every DoH query would fail.
+void configureTrustStore(CURL* curl)
+{
+#if defined(Q_OS_WIN)
+    curl_easy_setopt(curl, CURLOPT_CAINFO, nullptr);
+    curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_NATIVE_CA));
+#elif defined(Q_OS_LINUX)
+    static const QByteArray caFile = []() -> QByteArray {
+        const QByteArray overridden = qgetenv("SSL_CERT_FILE");
+        if (!overridden.isEmpty()) {
+            return overridden;
+        }
+        for (const char* candidate : {
+                 "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch, Alpine
+                 "/etc/pki/tls/certs/ca-bundle.crt",                  // Fedora, RHEL
+                 "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // Fedora, RHEL
+                 "/etc/ssl/ca-bundle.pem",                            // openSUSE
+                 "/etc/ssl/cert.pem"}) {
+            if (QFileInfo::exists(QString::fromLatin1(candidate))) {
+                return candidate;
+            }
+        }
+        return {}; // Keep libcurl's compiled-in default.
+    }();
+    if (!caFile.isEmpty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, caFile.constData());
+    }
+#else
+    Q_UNUSED(curl);
+#endif
 }
 
 bool initializeCurl()
@@ -174,17 +209,7 @@ void DohResolver::cancel()
 
 QUrl DohResolver::endpoint() const
 {
-    QUrl url(m_entry.address);
-    if (url.scheme().isEmpty()) {
-        url = QUrl(QStringLiteral("https://%1/dns-query").arg(m_entry.address));
-    }
-    if (!url.isValid() || url.scheme() != QLatin1String("https") || url.host().isEmpty()) {
-        return {};
-    }
-    if (url.port() < 0 && m_entry.port >= 1 && m_entry.port <= 65535) {
-        url.setPort(m_entry.port);
-    }
-    return url;
+    return ResolverImport::dohEndpoint(m_entry.address, m_entry.port);
 }
 
 void DohResolver::query(const QString& domain, QueryCallback callback)
@@ -195,7 +220,7 @@ void DohResolver::query(const QString& domain, QueryCallback callback)
     m_lastAuthenticatedDataBit = false;
 
     const quint16 transactionId = static_cast<quint16>(QRandomGenerator::global()->bounded(1, 0xffff));
-    const QByteArray queryPacket = DnsPacket::buildQuery(domain, transactionId, m_queryType);
+    const QByteArray queryPacket = DnsPacket::buildQuery(domain, transactionId, m_queryType, m_checkingDisabled);
     const QUrl url = endpoint();
     if (queryPacket.isEmpty()) {
         m_lastError = QStringLiteral("could not build DNS query for %1").arg(domain);
@@ -252,6 +277,7 @@ DohResolver::CurlResult DohResolver::performQuery(QByteArray url, QByteArray que
     curl_easy_setopt(m_curl, CURLOPT_ERRORBUFFER, errorBuffer);
     curl_easy_setopt(m_curl, CURLOPT_FRESH_CONNECT, 0L);
     curl_easy_setopt(m_curl, CURLOPT_FORBID_REUSE, 0L);
+    configureTrustStore(m_curl);
 
     const auto perform = [this, &result, &errorBuffer]() {
         const CURLMcode addResult = curl_multi_add_handle(m_multi, m_curl);
@@ -307,6 +333,12 @@ DohResolver::CurlResult DohResolver::performQuery(QByteArray url, QByteArray que
         curl_easy_setopt(m_curl, CURLOPT_FRESH_CONNECT, 0L);
     }
 
+    // The lookup blocks, so do it here rather than in the thread that owns this
+    // object: the inspector and checks run their resolvers on the GUI thread.
+    if (result.code == CURLE_COULDNT_RESOLVE_HOST || result.code == CURLE_COULDNT_CONNECT) {
+        result.hint = resolutionHint(QUrl::fromEncoded(url).host());
+    }
+
     curl_easy_getinfo(m_curl, CURLINFO_RESPONSE_CODE, &result.statusCode);
     curl_easy_getinfo(m_curl, CURLINFO_HTTP_VERSION, &result.httpVersion);
     return result;
@@ -327,7 +359,7 @@ void DohResolver::finishQuery()
         m_lastError = QStringLiteral("%1 (%2)%3")
             .arg(QString::fromLocal8Bit(result.error))
             .arg(static_cast<int>(result.code))
-            .arg(resolutionHint(url.host()));
+            .arg(result.hint);
     } else if (result.statusCode < 200 || result.statusCode >= 300) {
         m_lastError = QStringLiteral("HTTP %1 from %2").arg(result.statusCode).arg(url.toString());
     } else if (!acceptResponse(result.payload, m_transactionId, m_domain)) {

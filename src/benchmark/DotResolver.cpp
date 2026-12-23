@@ -45,20 +45,25 @@ DotResolver::DotResolver(const ResolverEntry& entry, int timeoutMs, QObject* par
 
     connect(&m_socket, &QSslSocket::readyRead, this, [this]() {
         m_buffer.append(m_socket.readAll());
-        if (m_buffer.size() < 2) {
-            return;
+        while (m_buffer.size() >= 2) {
+            const quint16 length = qFromBigEndian<quint16>(reinterpret_cast<const uchar*>(m_buffer.constData()));
+            if (m_buffer.size() < 2 + length) {
+                return;
+            }
+            const QByteArray response = m_buffer.mid(2, length);
+            m_buffer.remove(0, 2 + length);
+            // The connection outlives a timed-out query, so its late answer may
+            // still arrive. It must not be taken for the answer to this one.
+            if (!m_queryInFlight || !DnsPacket::hasExpectedResponseId(response, m_transactionId)) {
+                continue;
+            }
+            const bool valid = acceptResponse(response, m_transactionId, m_expectedDomain);
+            m_lastAuthenticatedDataBit = valid && DnsPacket::authenticatedDataBit(response);
+            if (!valid && m_lastError.isEmpty()) {
+                m_lastError = m_response.valid ? m_response.status() : m_response.error;
+            }
+            finish(valid ? m_elapsed.nsecsElapsed() / 1'000'000.0 : 0.0, valid);
         }
-        const quint16 length = qFromBigEndian<quint16>(reinterpret_cast<const uchar*>(m_buffer.constData()));
-        if (m_buffer.size() < 2 + length) {
-            return;
-        }
-        const QByteArray response = m_buffer.mid(2, length);
-        const bool valid = acceptResponse(response, m_transactionId, m_expectedDomain);
-        m_lastAuthenticatedDataBit = valid && DnsPacket::authenticatedDataBit(response);
-        if (!valid && m_lastError.isEmpty()) {
-            m_lastError = m_response.valid ? m_response.status() : m_response.error;
-        }
-        finish(valid ? m_elapsed.nsecsElapsed() / 1'000'000.0 : 0.0, valid);
     });
 }
 
@@ -96,7 +101,7 @@ void DotResolver::query(const QString& domain, QueryCallback callback)
     m_retryingAfterClosedConnection = false;
     m_transactionId = static_cast<quint16>(QRandomGenerator::global()->bounded(1, 0xffff));
     m_expectedDomain = domain;
-    const QByteArray dnsPacket = DnsPacket::buildQuery(domain, m_transactionId, m_queryType);
+    const QByteArray dnsPacket = DnsPacket::buildQuery(domain, m_transactionId, m_queryType, m_checkingDisabled);
     if (dnsPacket.isEmpty()) {
         m_lastError = QStringLiteral("could not build DNS query for %1").arg(domain);
         callback(0, false);
@@ -105,7 +110,6 @@ void DotResolver::query(const QString& domain, QueryCallback callback)
 
     m_callback = std::move(callback);
     m_queryInFlight = true;
-    m_buffer.clear();
     m_currentDnsPacket = dnsPacket;
 
     if (m_socket.state() == QAbstractSocket::ConnectedState && m_socket.isEncrypted()) {
@@ -127,6 +131,7 @@ void DotResolver::connectAndSendCurrentQuery()
     if (m_socket.state() != QAbstractSocket::UnconnectedState) {
         m_socket.abort();
     }
+    m_buffer.clear();
     m_timeout.start(m_timeoutMs);
     m_socket.connectToHostEncrypted(m_entry.address, static_cast<quint16>(m_entry.port));
 }
@@ -166,8 +171,7 @@ bool DotResolver::retryCurrentQueryAfterClosedConnection()
         return false;
     }
 
-    const QString error = m_socket.errorString();
-    if (!error.contains(QStringLiteral("closed"), Qt::CaseInsensitive)) {
+    if (m_socket.error() != QAbstractSocket::RemoteHostClosedError) {
         return false;
     }
 

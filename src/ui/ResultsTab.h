@@ -1,8 +1,7 @@
 #pragma once
 
-#include "model/ResolverEntry.h"
+#include "benchmark/ResultSummary.h"
 
-#include <QList>
 #include <QWidget>
 
 class QLabel;
@@ -12,9 +11,11 @@ class ResultsTab : public QWidget {
 
 public:
     explicit ResultsTab(QWidget* parent = nullptr);
-    void setSummary(const QString& summary);
-    void setResults(const QString& summary, const QList<ResolverEntry>& entries);
+    void setMessage(const QString& message);
+    void setSummary(const ResultSummary& summary);
 
 private:
-    QLabel* m_label = nullptr;
+    QLabel* m_headline = nullptr;
+    QLabel* m_advice = nullptr;
+    QLabel* m_details = nullptr;
 };

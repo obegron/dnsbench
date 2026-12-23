@@ -3,6 +3,7 @@
 #include "benchmark/BenchmarkController.h"
 #include "detection/SystemDnsDetector.h"
 #include "export/ResultExporter.h"
+#include "model/ResolverImport.h"
 #include "model/ResolverModel.h"
 
 #include <QCommandLineParser>
@@ -10,12 +11,24 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QHash>
-#include <QHostAddress>
 #include <QSet>
 #include <QTextStream>
-#include <QUrl>
 
 #include <algorithm>
+#include <cstdio>
+
+#if defined(Q_OS_WIN)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -67,31 +80,13 @@ QStringList loadDomains(int limit, const QString& filePath, QTextStream& err, bo
     return domains;
 }
 
-bool inferProtocol(const QString& address, ResolverProtocol* protocol)
+bool standardErrorIsTerminal()
 {
-    QHostAddress host;
-    if (host.setAddress(address)) {
-        *protocol = host.protocol() == QAbstractSocket::IPv6Protocol ? ResolverProtocol::IPv6 : ResolverProtocol::IPv4;
-        return true;
-    }
-
-    const QUrl url(address);
-    if (url.isValid() && url.scheme() == QLatin1String("https") && !url.host().isEmpty()) {
-        *protocol = ResolverProtocol::DoH;
-        return true;
-    }
-
-    if (address.contains(QStringLiteral("dns-query")) || address.contains(QLatin1Char('/'))) {
-        *protocol = ResolverProtocol::DoH;
-        return true;
-    }
-
-    if (address.contains(QLatin1Char('.'))) {
-        *protocol = ResolverProtocol::DoT;
-        return true;
-    }
-
-    return false;
+#if defined(Q_OS_WIN)
+    return _isatty(_fileno(stderr)) != 0;
+#else
+    return isatty(STDERR_FILENO) != 0;
+#endif
 }
 
 bool parseResolverSpec(const QString& spec, int index, ResolverEntry* entry, QString* error)
@@ -106,7 +101,7 @@ bool parseResolverSpec(const QString& spec, int index, ResolverEntry* entry, QSt
 
     entry->address = parts.at(0).trimmed();
     ResolverProtocol protocol = ResolverProtocol::IPv4;
-    bool protocolKnown = inferProtocol(entry->address, &protocol);
+    bool protocolKnown = ResolverImport::inferProtocol(entry->address, &protocol);
     if (parts.size() >= 2 && !parts.at(1).trimmed().isEmpty()) {
         bool ok = false;
         protocol = protocolFromString(parts.at(1), &ok);
@@ -143,23 +138,23 @@ bool parseResolverSpec(const QString& spec, int index, ResolverEntry* entry, QSt
         ? parts.at(3).trimmed()
         : QStringLiteral("Resolver %1").arg(index + 1);
     entry->enabled = true;
-    entry->id = ResolverModel::makeId(*entry);
-    return true;
+    return ResolverImport::normalize(entry, error);
 }
 
-QList<ResolverEntry> parseManualResolvers(const QStringList& specs, QTextStream& err)
+bool parseManualResolvers(const QStringList& specs, QList<ResolverEntry>* entries, QTextStream& err)
 {
-    QList<ResolverEntry> entries;
+    bool allValid = true;
     for (int i = 0; i < specs.size(); ++i) {
         ResolverEntry entry;
         QString error;
         if (!parseResolverSpec(specs.at(i), i, &entry, &error)) {
-            err << "Skipping resolver '" << specs.at(i) << "': " << error << '\n';
+            err << "--resolver '" << specs.at(i) << "': " << error << '\n';
+            allValid = false;
             continue;
         }
-        entries.push_back(entry);
+        entries->push_back(entry);
     }
-    return entries;
+    return allValid;
 }
 
 void mergeUniqueResolvers(QList<ResolverEntry>* target, const QList<ResolverEntry>& source)
@@ -176,9 +171,7 @@ void mergeUniqueResolvers(QList<ResolverEntry>* target, const QList<ResolverEntr
     }
 }
 
-}
-
-int runHeadlessBenchmark(QCoreApplication& app)
+int runBenchmark(QCoreApplication& app)
 {
     QTextStream out(stdout);
     QTextStream err(stderr);
@@ -199,7 +192,19 @@ int runHeadlessBenchmark(QCoreApplication& app)
     parser.addOption({QStringLiteral("uncached"), QStringLiteral("Also measure unique uncached names after the cached pass.")});
     parser.addOption({QStringLiteral("csv"), QStringLiteral("Print CSV instead of a Markdown table.")});
     parser.addOption({QStringLiteral("verbose"), QStringLiteral("Print per-query benchmark log lines to stderr.")});
-    parser.process(app);
+    // Not process(): it calls exit() itself, with status 1 for bad options.
+    if (!parser.parse(app.arguments())) {
+        err << parser.errorText() << '\n';
+        return 2;
+    }
+    if (parser.isSet(QStringLiteral("help"))) {
+        out << parser.helpText();
+        return 0;
+    }
+    if (parser.isSet(QStringLiteral("version"))) {
+        out << QCoreApplication::applicationName() << ' ' << QCoreApplication::applicationVersion() << '\n';
+        return 0;
+    }
 
     bool ok = false;
     const int samples = parser.value(QStringLiteral("samples")).toInt(&ok);
@@ -224,7 +229,10 @@ int runHeadlessBenchmark(QCoreApplication& app)
         return 2;
     }
 
-    QList<ResolverEntry> entries = parseManualResolvers(parser.values(QStringLiteral("resolver")), err);
+    QList<ResolverEntry> entries;
+    if (!parseManualResolvers(parser.values(QStringLiteral("resolver")), &entries, err)) {
+        return 2;
+    }
     if (parser.isSet(QStringLiteral("system-dns"))) {
         std::unique_ptr<SystemDnsDetector> detector = createSystemDnsDetector();
         if (detector) {
@@ -264,6 +272,17 @@ int runHeadlessBenchmark(QCoreApplication& app)
     if (parser.isSet(QStringLiteral("verbose"))) {
         QObject::connect(&controller, &BenchmarkController::logLine, &app, [&](const QString& line) {
             err << line << '\n';
+            err.flush();
+        });
+    } else if (standardErrorIsTerminal()) {
+        QObject::connect(&controller, &BenchmarkController::progressUpdated, &app, [&](int completed, int total, qint64 elapsedMs) {
+            err << QStringLiteral("\r%1/%2 queries").arg(completed).arg(total);
+            if (completed > 0 && completed < total) {
+                err << QStringLiteral(", about %1 s left   ").arg((elapsedMs * (total - completed) / completed + 999) / 1000);
+            } else if (completed >= total) {
+                err << QStringLiteral("%1\n").arg(QString(24, QLatin1Char(' ')));
+            }
+            err.flush();
         });
     }
 
@@ -281,5 +300,20 @@ int runHeadlessBenchmark(QCoreApplication& app)
         return entry.status == ResolverStatus::Finished && entry.stats.hasSamples();
     });
     const int exitCode = hasResult ? 0 : 1;
+    return exitCode;
+}
+
+}
+
+int runHeadlessBenchmark(QCoreApplication& app)
+{
+    const int exitCode = runBenchmark(app);
+#if defined(Q_OS_WIN)
+    // Unloading Qt's plugins at exit can hang (seen under Wine). All output has
+    // been written by now, so end the process the way the main window does.
+    std::fflush(stdout);
+    std::fflush(stderr);
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(exitCode));
+#endif
     return exitCode;
 }

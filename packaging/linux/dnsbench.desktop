@@ -1,9 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=DNS Benchmark
-Comment=Benchmark DNS resolvers
+GenericName=DNS Resolver Benchmark
+Comment=Find the fastest DNS resolver and inspect DNS answers
 Exec=dnsbench
 Icon=dnsbench
 Terminal=false
-Categories=Network;
+Categories=Network;Monitor;Qt;
+Keywords=DNS;resolver;nameserver;latency;DoH;DoT;DNSSEC;speed;
 StartupNotify=true
+StartupWMClass=dnsbench

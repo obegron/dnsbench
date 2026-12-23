@@ -2,12 +2,15 @@
 
 #include "benchmark/PassAggregation.h"
 #include "benchmark/ResultRanking.h"
+#include "benchmark/ResultSummary.h"
 #include "detection/SystemDnsDetector.h"
 #include "export/ResultExporter.h"
+#include "model/ResolverImport.h"
 #include "model/TestSites.h"
 #include "ui/AddResolverDialog.h"
 #include "ui/ResultsTab.h"
 #include "ui/InspectorWidget.h"
+#include "ui/ChecksWidget.h"
 #include "ui/HistoryWidget.h"
 #include "session/SessionStore.h"
 #include "ui/TestSitesDialog.h"
@@ -47,6 +50,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QSet>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -83,6 +87,21 @@ constexpr int renderedMarkdownRowLimit = 250;
 constexpr int maxModelUpdatesPerFlush = 50;
 constexpr int browserImportDefaultLimit = 100;
 constexpr int browserImportLookbackDays = 30;
+constexpr int defaultSampleCount = 50;
+// Assumed response time when estimating how long a run takes.
+constexpr int typicalResponseMs = 25;
+
+QString formatDuration(qint64 ms)
+{
+    const qint64 seconds = (ms + 999) / 1000;
+    if (seconds < 60) {
+        return QStringLiteral("%1 s").arg(seconds);
+    }
+    if (seconds < 3600) {
+        return QStringLiteral("%1 min %2 s").arg(seconds / 60).arg(seconds % 60, 2, 10, QLatin1Char('0'));
+    }
+    return QStringLiteral("%1 h %2 min").arg(seconds / 3600).arg(seconds % 3600 / 60, 2, 10, QLatin1Char('0'));
+}
 
 enum class ResultFilter {
     All = 0,
@@ -405,12 +424,21 @@ public:
         if (m_combinedRanking == combinedRanking) {
             return;
         }
+        m_combinedRanking = combinedRanking;
+        invalidate(); // Affects both the order and the filter.
+    }
+
+    void setHiddenProtocols(const QSet<int>& protocols)
+    {
+        if (m_hiddenProtocols == protocols) {
+            return;
+        }
 #if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
         beginFilterChange();
-        m_combinedRanking = combinedRanking;
+        m_hiddenProtocols = protocols;
         endFilterChange(QSortFilterProxyModel::Direction::Rows);
 #else
-        m_combinedRanking = combinedRanking;
+        m_hiddenProtocols = protocols;
         invalidateFilter();
 #endif
     }
@@ -418,6 +446,9 @@ public:
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override
     {
+        if (m_hiddenProtocols.contains(sourceModel()->index(sourceRow, ResolverModel::ProtocolColumn, sourceParent).data(Qt::UserRole).toInt())) {
+            return false;
+        }
         if (m_resultFilter == ResultFilter::All) {
             return true;
         }
@@ -440,8 +471,8 @@ protected:
 
     bool lessThan(const QModelIndex& left, const QModelIndex& right) const override
     {
-        const bool leftPinned = sourceModel()->index(left.row(), ResolverModel::PinColumn).data(Qt::UserRole).toBool();
-        const bool rightPinned = sourceModel()->index(right.row(), ResolverModel::PinColumn).data(Qt::UserRole).toBool();
+        const bool leftPinned = left.data(ResolverModel::PinnedRole).toBool();
+        const bool rightPinned = right.data(ResolverModel::PinnedRole).toBool();
         if (leftPinned != rightPinned) {
             return sortOrder() == Qt::AscendingOrder ? leftPinned : !leftPinned;
         }
@@ -453,7 +484,8 @@ protected:
         }
 
         switch (static_cast<ResolverModel::Column>(left.column())) {
-        case ResolverModel::PinColumn:
+        case ResolverModel::TestColumn:
+            return left.data(Qt::UserRole).toBool() && !right.data(Qt::UserRole).toBool();
         case ResolverModel::DisplayNameColumn:
         case ResolverModel::AddressColumn:
         case ResolverModel::ProtocolColumn:
@@ -469,6 +501,11 @@ protected:
         case ResolverModel::MinColumn:
         case ResolverModel::MaxColumn:
         case ResolverModel::LossColumn:
+            if (m_combinedRanking) {
+                // Two numbers per cell: order by their average, as the ranking does.
+                return left.data(Qt::UserRole).toDouble() + left.data(ResolverModel::UncachedValueRole).toDouble()
+                    < right.data(Qt::UserRole).toDouble() + right.data(ResolverModel::UncachedValueRole).toDouble();
+            }
             if (left.data(Qt::UserRole).toDouble() != right.data(Qt::UserRole).toDouble()) {
                 return left.data(Qt::UserRole).toDouble() < right.data(Qt::UserRole).toDouble();
             }
@@ -485,6 +522,7 @@ protected:
 private:
     ResultFilter m_resultFilter = ResultFilter::All;
     bool m_combinedRanking = false;
+    QSet<int> m_hiddenProtocols;
 
     int resultRank(int sourceRow, const QModelIndex& sourceParent = {}) const
     {
@@ -500,6 +538,7 @@ private:
 
         switch (status) {
         case ResolverStatus::Finished:
+        case ResolverStatus::Stopped:
             if (!hasSamples || (m_combinedRanking && !hasUncachedSamples)) {
                 return 4;
             }
@@ -509,8 +548,6 @@ private:
         case ResolverStatus::Sidelined:
         case ResolverStatus::Failed:
             return 3;
-        case ResolverStatus::Stopped:
-            return 4;
         case ResolverStatus::Idle:
         case ResolverStatus::Disabled:
             return 5;
@@ -558,7 +595,7 @@ public:
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
         const auto status = static_cast<ResolverStatus>(index.sibling(index.row(), ResolverModel::StatusColumn).data(Qt::UserRole).toInt());
-        if (status != ResolverStatus::Finished || !index.data(ResolverModel::HasSamplesRole).toBool()) {
+        if ((status != ResolverStatus::Finished && status != ResolverStatus::Stopped) || !index.data(ResolverModel::HasSamplesRole).toBool()) {
             QStyledItemDelegate::paint(painter, option, index);
             return;
         }
@@ -584,11 +621,14 @@ public:
 
         painter->save();
         painter->setRenderHint(QPainter::Antialiasing, false);
-        painter->fillRect(bar, QColor(235, 238, 241));
+        QColor track = option.palette.color(QPalette::Text);
+        track.setAlphaF(0.10F);
+        painter->fillRect(bar, track);
         painter->fillRect(QRect(bar.left(), bar.top(), fillWidth, bar.height()), fill);
-        painter->setPen(QColor(33, 37, 43));
+        const bool selected = option.state.testFlag(QStyle::State_Selected);
+        painter->setPen(option.palette.color(selected ? QPalette::HighlightedText : QPalette::Text));
         painter->drawText(option.rect.adjusted(8, 0, -8, 0), Qt::AlignVCenter | Qt::AlignRight,
-            QStringLiteral("%1 ms").arg(median, 0, 'f', 1));
+            index.data(Qt::DisplayRole).toString());
         painter->restore();
     }
 };
@@ -722,17 +762,7 @@ QString resolverPortDetailsLine(const ResolverEntry& entry)
     if (entry.protocol != ResolverProtocol::DoH) {
         return QStringLiteral("Port: %1").arg(entry.port);
     }
-
-    QUrl url(entry.address);
-    if (url.scheme().isEmpty()) {
-        url = QUrl(QStringLiteral("https://%1/dns-query").arg(entry.address));
-    }
-
-    const bool explicitPort = url.port() > 0;
-    const int effectivePort = explicitPort ? url.port() : entry.port;
-    return explicitPort
-        ? QStringLiteral("Endpoint port: %1 (from URL)").arg(effectivePort)
-        : QStringLiteral("Endpoint port: %1").arg(effectivePort);
+    return QStringLiteral("Endpoint: %1").arg(ResolverImport::dohEndpoint(entry.address, entry.port).toString());
 }
 
 QList<ResolverEntry> builtInResolvers()
@@ -765,551 +795,16 @@ QList<ResolverEntry> builtInResolvers()
     };
 }
 
-struct ImportResult {
-    QList<ResolverEntry> entries;
-    int skipped = 0;
-    QStringList warnings;
-};
-
-QString normalizedColumnName(QString value)
+bool isBuiltInResolverId(const QString& id)
 {
-    value = value.trimmed().toLower();
-    value.remove(QRegularExpression(QStringLiteral("[^a-z0-9]")));
-    return value;
-}
-
-bool parseLooseProtocol(const QString& value, ResolverProtocol* protocol)
-{
-    QString normalized = value.trimmed().toLower();
-    normalized.remove(QString::fromUtf8("\xf0\x9f\x8c\x90"));
-    normalized.remove(QString::fromUtf8("\xf0\x9f\x94\x92"));
-    normalized = normalized.trimmed();
-    if (normalized.contains(QStringLiteral("ipv4"))) {
-        if (protocol) {
-            *protocol = ResolverProtocol::IPv4;
-        }
-        return true;
-    }
-    if (normalized.contains(QStringLiteral("ipv6"))) {
-        if (protocol) {
-            *protocol = ResolverProtocol::IPv6;
-        }
-        return true;
-    }
-    if (normalized == QLatin1String("doh") || normalized.contains(QStringLiteral("https"))) {
-        if (protocol) {
-            *protocol = ResolverProtocol::DoH;
-        }
-        return true;
-    }
-    if (normalized == QLatin1String("dot") || normalized.contains(QStringLiteral("tls"))) {
-        if (protocol) {
-            *protocol = ResolverProtocol::DoT;
-        }
-        return true;
-    }
-    return false;
-}
-
-bool parseBoolToken(const QString& value, bool fallback)
-{
-    const QString normalized = value.trimmed().toLower();
-    if (normalized == QLatin1String("1") || normalized == QLatin1String("true")
-        || normalized == QLatin1String("yes") || normalized == QLatin1String("on")
-        || normalized == QLatin1String("checked")) {
-        return true;
-    }
-    if (normalized == QLatin1String("0") || normalized == QLatin1String("false")
-        || normalized == QLatin1String("no") || normalized == QLatin1String("off")
-        || normalized == QLatin1String("unchecked")) {
-        return false;
-    }
-    return fallback;
-}
-
-bool isLikelyHostname(const QString& value)
-{
-    static const QRegularExpression pattern(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$"));
-    return value.contains(QLatin1Char('.')) && pattern.match(value).hasMatch();
-}
-
-bool splitAddressPort(QString* address, int* port)
-{
-    QString value = address->trimmed();
-    const QRegularExpression bracketedIpv6(QStringLiteral("^\\[([^\\]]+)\\]:(\\d{1,5})$"));
-    const QRegularExpressionMatch bracketMatch = bracketedIpv6.match(value);
-    if (bracketMatch.hasMatch()) {
-        const int parsedPort = bracketMatch.captured(2).toInt();
-        if (parsedPort >= 1 && parsedPort <= 65535) {
-            *address = bracketMatch.captured(1);
-            *port = parsedPort;
-            return true;
-        }
-    }
-
-    if (value.count(QLatin1Char(':')) == 1) {
-        const int separator = value.lastIndexOf(QLatin1Char(':'));
-        bool ok = false;
-        const int parsedPort = value.mid(separator + 1).toInt(&ok);
-        if (ok && parsedPort >= 1 && parsedPort <= 65535) {
-            *address = value.left(separator);
-            *port = parsedPort;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool inferProtocol(const QString& address, ResolverProtocol* protocol)
-{
-    const QString trimmed = address.trimmed();
-    QString candidateAddress = trimmed;
-    int ignoredPort = 0;
-    splitAddressPort(&candidateAddress, &ignoredPort);
-
-    QHostAddress host;
-    if (host.setAddress(candidateAddress)) {
-        if (protocol) {
-            *protocol = host.protocol() == QAbstractSocket::IPv6Protocol ? ResolverProtocol::IPv6 : ResolverProtocol::IPv4;
-        }
-        return true;
-    }
-
-    const QUrl url(trimmed);
-    if (url.isValid() && (url.scheme() == QLatin1String("https") || url.scheme() == QLatin1String("http")) && !url.host().isEmpty()) {
-        if (protocol) {
-            *protocol = ResolverProtocol::DoH;
-        }
-        return true;
-    }
-
-    if (trimmed.contains(QLatin1Char('/')) || trimmed.contains(QStringLiteral("dns-query"))) {
-        if (protocol) {
-            *protocol = ResolverProtocol::DoH;
-        }
-        return true;
-    }
-
-    if (isLikelyHostname(trimmed)) {
-        if (protocol) {
-            *protocol = ResolverProtocol::DoT;
-        }
-        return true;
-    }
-
-    return false;
-}
-
-bool normalizeImportedResolver(ResolverEntry* entry, QString* reason)
-{
-    entry->displayName = entry->displayName.trimmed();
-    entry->address = entry->address.trimmed();
-    if (entry->address.isEmpty()) {
-        if (reason) {
-            *reason = QStringLiteral("missing address");
-        }
-        return false;
-    }
-
-    splitAddressPort(&entry->address, &entry->port);
-    QHostAddress importedHost;
-    if (importedHost.setAddress(entry->address)) {
-        const ResolverProtocol inferredProtocol = importedHost.protocol() == QAbstractSocket::IPv6Protocol
-            ? ResolverProtocol::IPv6
-            : ResolverProtocol::IPv4;
-        if (entry->protocol == ResolverProtocol::IPv4 || entry->protocol == ResolverProtocol::IPv6) {
-            entry->protocol = inferredProtocol;
-        }
-    }
-    if (entry->port <= 0 || entry->port > 65535) {
-        entry->port = defaultPortForProtocol(entry->protocol);
-    }
-
-    if (entry->protocol == ResolverProtocol::IPv4 || entry->protocol == ResolverProtocol::IPv6) {
-        QHostAddress host;
-        if (!host.setAddress(entry->address)) {
-            if (reason) {
-                *reason = QStringLiteral("UDP resolvers must be IP addresses");
-            }
-            return false;
-        }
-        if (entry->protocol == ResolverProtocol::IPv4 && host.protocol() != QAbstractSocket::IPv4Protocol) {
-            if (reason) {
-                *reason = QStringLiteral("address is not IPv4");
-            }
-            return false;
-        }
-        if (entry->protocol == ResolverProtocol::IPv6 && host.protocol() != QAbstractSocket::IPv6Protocol) {
-            if (reason) {
-                *reason = QStringLiteral("address is not IPv6");
-            }
-            return false;
-        }
-    } else if (entry->protocol == ResolverProtocol::DoH) {
-        QUrl url(entry->address.contains(QStringLiteral("://"))
-                ? entry->address
-                : QStringLiteral("https://%1/dns-query").arg(entry->address));
-        if (!url.isValid() || url.scheme() != QLatin1String("https") || url.host().isEmpty()) {
-            if (reason) {
-                *reason = QStringLiteral("invalid DoH URL or host (HTTPS is required)");
-            }
-            return false;
-        }
-    } else if (entry->protocol == ResolverProtocol::DoT) {
-        QHostAddress host;
-        if (!host.setAddress(entry->address) && !isLikelyHostname(entry->address)) {
-            if (reason) {
-                *reason = QStringLiteral("invalid DoT IP address or hostname");
-            }
-            return false;
-        }
-    }
-
-    entry->systemResolver = false;
-    entry->builtInResolver = false;
-    entry->status = ResolverStatus::Idle;
-    entry->stats = {};
-    entry->samples.clear();
-    entry->dnssecAuthenticatedDataSeen = false;
-    entry->id = ResolverModel::makeId(*entry);
-    return true;
-}
-
-QStringList splitDelimitedLine(const QString& line, QChar delimiter)
-{
-    QStringList values;
-    QString current;
-    bool quoted = false;
-    for (int i = 0; i < line.size(); ++i) {
-        const QChar ch = line.at(i);
-        if (ch == QLatin1Char('"')) {
-            if (quoted && i + 1 < line.size() && line.at(i + 1) == QLatin1Char('"')) {
-                current.append(ch);
-                ++i;
-            } else {
-                quoted = !quoted;
-            }
-            continue;
-        }
-        if (ch == delimiter && !quoted) {
-            values.push_back(current.trimmed());
-            current.clear();
-            continue;
-        }
-        current.append(ch);
-    }
-    values.push_back(current.trimmed());
-    return values;
-}
-
-QStringList splitMarkdownRow(QString line)
-{
-    line = line.trimmed();
-    if (line.startsWith(QLatin1Char('|'))) {
-        line.remove(0, 1);
-    }
-    if (line.endsWith(QLatin1Char('|'))) {
-        line.chop(1);
-    }
-
-    QStringList values;
-    QString current;
-    bool escaped = false;
-    for (const QChar ch : line) {
-        if (escaped) {
-            current.append(ch);
-            escaped = false;
-            continue;
-        }
-        if (ch == QLatin1Char('\\')) {
-            escaped = true;
-            continue;
-        }
-        if (ch == QLatin1Char('|')) {
-            values.push_back(current.trimmed());
-            current.clear();
-            continue;
-        }
-        current.append(ch);
-    }
-    values.push_back(current.trimmed());
-    return values;
-}
-
-QChar delimiterForLine(const QString& line)
-{
-    if (line.contains(QLatin1Char('\t'))) {
-        return QLatin1Char('\t');
-    }
-    if (line.contains(QLatin1Char(';')) && !line.contains(QLatin1Char(','))) {
-        return QLatin1Char(';');
-    }
-    return QLatin1Char(',');
-}
-
-bool looksLikeHeader(const QStringList& values)
-{
-    bool hasAddress = false;
-    bool hasProtocol = false;
-    for (const QString& value : values) {
-        const QString normalized = normalizedColumnName(value);
-        hasAddress = hasAddress || normalized == QLatin1String("address")
-            || normalized == QLatin1String("url") || normalized == QLatin1String("host")
-            || normalized == QLatin1String("resolver") || normalized == QLatin1String("addressurl");
-        hasProtocol = hasProtocol || normalized == QLatin1String("protocol")
-            || normalized == QLatin1String("proto") || normalized == QLatin1String("type");
-    }
-    return hasAddress || hasProtocol;
-}
-
-int columnIndex(const QHash<QString, int>& columns, std::initializer_list<const char*> names)
-{
-    for (const char* name : names) {
-        const auto it = columns.constFind(QString::fromLatin1(name));
-        if (it != columns.cend()) {
-            return it.value();
-        }
-    }
-    return -1;
-}
-
-QString valueAt(const QStringList& values, int index)
-{
-    return index >= 0 && index < values.size() ? values.at(index).trimmed() : QString();
-}
-
-bool resolverFromHeaderRow(const QStringList& values, const QHash<QString, int>& columns, ResolverEntry* entry)
-{
-    const int addressIndex = columnIndex(columns, {"address", "url", "host", "resolver", "addressurl"});
-    const QString address = valueAt(values, addressIndex);
-    if (address.isEmpty()) {
-        return false;
-    }
-
-    bool hasProtocol = false;
-    ResolverProtocol protocol = ResolverProtocol::IPv4;
-    const QString protocolText = valueAt(values, columnIndex(columns, {"protocol", "proto", "type"}));
-    if (!protocolText.isEmpty()) {
-        hasProtocol = parseLooseProtocol(protocolText, &protocol);
-    }
-    if (!hasProtocol && !inferProtocol(address, &protocol)) {
-        return false;
-    }
-
-    bool portOk = false;
-    const int port = valueAt(values, columnIndex(columns, {"port"})).toInt(&portOk);
-    entry->address = address;
-    entry->protocol = protocol;
-    entry->port = portOk ? port : defaultPortForProtocol(protocol);
-    entry->displayName = valueAt(values, columnIndex(columns, {"displayname", "name", "label"}));
-    entry->pinned = parseBoolToken(valueAt(values, columnIndex(columns, {"pin", "pinned"})), false);
-    entry->enabled = parseBoolToken(valueAt(values, columnIndex(columns, {"enabled"})), true);
-    return true;
-}
-
-bool resolverFromLooseRow(const QStringList& rawValues, ResolverEntry* entry)
-{
-    QStringList values;
-    for (const QString& value : rawValues) {
-        const QString trimmed = value.trimmed();
-        if (!trimmed.isEmpty()) {
-            values.push_back(trimmed);
-        }
-    }
-    if (values.isEmpty()) {
-        return false;
-    }
-
-    if (values.size() == 1) {
-        QString address = values.first();
-        int port = defaultPortForProtocol(ResolverProtocol::IPv4);
-        splitAddressPort(&address, &port);
-        QHostAddress host;
-        if (host.setAddress(address)) {
-            entry->address = address;
-            entry->protocol = host.protocol() == QAbstractSocket::IPv6Protocol ? ResolverProtocol::IPv6 : ResolverProtocol::IPv4;
-            entry->port = port;
-            entry->enabled = true;
-            entry->pinned = false;
-            return true;
-        }
-    }
-
-    int protocolIndex = -1;
-    ResolverProtocol protocol = ResolverProtocol::IPv4;
-    for (int i = 0; i < values.size(); ++i) {
-        if (parseLooseProtocol(values.at(i), &protocol)) {
-            protocolIndex = i;
-            break;
-        }
-    }
-
-    int portIndex = -1;
-    int port = 0;
-    for (int i = 0; i < values.size(); ++i) {
-        if (i == protocolIndex) {
-            continue;
-        }
-        bool ok = false;
-        const int parsed = values.at(i).toInt(&ok);
-        if (ok && parsed >= 1 && parsed <= 65535) {
-            portIndex = i;
-            port = parsed;
-            break;
-        }
-    }
-
-    int addressIndex = -1;
-    ResolverProtocol inferredProtocol = ResolverProtocol::IPv4;
-    for (int i = 0; i < values.size(); ++i) {
-        if (i == protocolIndex || i == portIndex) {
-            continue;
-        }
-        ResolverProtocol candidateProtocol = ResolverProtocol::IPv4;
-        if (inferProtocol(values.at(i), &candidateProtocol)) {
-            addressIndex = i;
-            inferredProtocol = candidateProtocol;
-            break;
-        }
-    }
-    if (addressIndex < 0) {
-        return false;
-    }
-
-    if (protocolIndex < 0) {
-        protocol = inferredProtocol;
-    }
-
-    QStringList nameParts;
-    for (int i = 0; i < values.size(); ++i) {
-        if (i != addressIndex && i != protocolIndex && i != portIndex) {
-            nameParts.push_back(values.at(i));
-        }
-    }
-
-    entry->address = values.at(addressIndex);
-    entry->protocol = protocol;
-    entry->port = portIndex >= 0 ? port : defaultPortForProtocol(protocol);
-    entry->displayName = nameParts.join(QStringLiteral(" ")).trimmed();
-    entry->enabled = true;
-    entry->pinned = false;
-    return true;
-}
-
-ImportResult parseResolverImport(const QByteArray& content)
-{
-    ImportResult result;
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(content, &parseError);
-    QJsonArray array;
-    bool hasJsonResolverArray = false;
-    if (parseError.error == QJsonParseError::NoError && document.isArray()) {
-        array = document.array();
-        hasJsonResolverArray = true;
-    } else if (parseError.error == QJsonParseError::NoError && document.isObject()
-        && document.object().value(QStringLiteral("resolvers")).isArray()) {
-        array = document.object().value(QStringLiteral("resolvers")).toArray();
-        hasJsonResolverArray = true;
-    }
-    if (hasJsonResolverArray) {
-        for (int i = 0; i < array.size(); ++i) {
-            if (!array.at(i).isObject()) {
-                ++result.skipped;
-                continue;
-            }
-            const QJsonObject object = array.at(i).toObject();
-            ResolverEntry entry;
-            entry.displayName = object.value(QStringLiteral("displayName")).toString(object.value(QStringLiteral("name")).toString());
-            entry.address = object.value(QStringLiteral("address")).toString(object.value(QStringLiteral("url")).toString());
-            ResolverProtocol protocol = ResolverProtocol::IPv4;
-            if (!parseLooseProtocol(object.value(QStringLiteral("protocol")).toString(), &protocol)
-                && !inferProtocol(entry.address, &protocol)) {
-                ++result.skipped;
-                result.warnings.push_back(QStringLiteral("JSON row %1 skipped: missing or unknown protocol.").arg(i + 1));
-                continue;
-            }
-            entry.protocol = protocol;
-            entry.port = object.value(QStringLiteral("port")).toInt(defaultPortForProtocol(protocol));
-            entry.pinned = object.value(QStringLiteral("pinned")).toBool(false);
-            entry.enabled = object.value(QStringLiteral("enabled")).toBool(true);
-
-            QString reason;
-            if (normalizeImportedResolver(&entry, &reason)) {
-                result.entries.push_back(entry);
-            } else {
-                ++result.skipped;
-                result.warnings.push_back(QStringLiteral("JSON row %1 skipped: %2.").arg(i + 1).arg(reason));
-            }
-        }
-        return result;
-    }
-    const QString text = QString::fromUtf8(content);
-    QStringList header;
-    QHash<QString, int> columns;
-    int lineNumber = 0;
-
-    for (QString line : text.split(QLatin1Char('\n'))) {
-        ++lineNumber;
-        line = line.trimmed();
-        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
-            continue;
-        }
-
-        QStringList values;
-        if (line.startsWith(QLatin1Char('|'))) {
-            values = splitMarkdownRow(line);
-            bool separator = true;
-            for (const QString& value : values) {
-                separator = separator && value.contains(QLatin1String("---"));
-            }
-            if (separator) {
-                continue;
-            }
-        } else {
-            values = splitDelimitedLine(line, delimiterForLine(line));
-        }
-
-        if (header.isEmpty() && looksLikeHeader(values)) {
-            header = values;
-            for (int i = 0; i < header.size(); ++i) {
-                columns.insert(normalizedColumnName(header.at(i)), i);
-            }
-            continue;
-        }
-
-        ResolverEntry entry;
-        const bool parsed = !header.isEmpty()
-            ? resolverFromHeaderRow(values, columns, &entry)
-            : resolverFromLooseRow(values, &entry);
-        if (!parsed) {
-            ++result.skipped;
-            continue;
-        }
-
-        QString reason;
-        if (normalizeImportedResolver(&entry, &reason)) {
-            result.entries.push_back(entry);
-        } else {
-            ++result.skipped;
-            if (result.warnings.size() < 8) {
-                result.warnings.push_back(QStringLiteral("Line %1 skipped: %2.").arg(lineNumber).arg(reason));
-            }
-        }
-    }
-
-    return result;
-}
-
-bool isBuiltInResolverName(const QString& displayName)
-{
-    static const QSet<QString> names = [] {
+    static const QSet<QString> ids = [] {
         QSet<QString> result;
         for (const ResolverEntry& entry : builtInResolvers()) {
-            result.insert(entry.displayName);
+            result.insert(entry.id);
         }
         return result;
     }();
-    return names.contains(displayName);
+    return ids.contains(id);
 }
 
 QToolButton* addMenuButton(QToolBar* toolbar, const QString& text, QMenu* menu)
@@ -1347,6 +842,7 @@ void MainWindow::prepareForExit()
     m_preparedForExit = true;
 
     if (m_inspector) m_inspector->shutdown();
+    if (m_checks) m_checks->shutdown();
     if (m_controller.isRunning()) stopBenchmark();
     saveSettings();
 }
@@ -1398,20 +894,6 @@ void MainWindow::applyToolbarTheme()
             QToolBar#benchmarkToolbar QCheckBox {
                 color: palette(window-text);
             }
-            QToolBar#benchmarkToolbar QComboBox,
-            QToolBar#benchmarkToolbar QSpinBox {
-                background: palette(base);
-                color: palette(text);
-                border: 1px solid palette(mid);
-                border-radius: 3px;
-                padding: 2px 4px;
-            }
-            QToolBar#benchmarkToolbar QComboBox::drop-down,
-            QToolBar#benchmarkToolbar QSpinBox::up-button,
-            QToolBar#benchmarkToolbar QSpinBox::down-button {
-                border: 0;
-                background: transparent;
-            }
         )css"));
     }
 }
@@ -1421,10 +903,17 @@ void MainWindow::updateRunAction()
     if (!m_runButton) {
         return;
     }
-    m_runButton->setText(m_controller.isRunning() ? QStringLiteral("Stop") : QStringLiteral("Start"));
-    m_runButton->setToolTip(m_controller.isRunning()
-            ? QStringLiteral("Stop the current benchmark")
-            : QStringLiteral("Start the benchmark"));
+    const bool running = m_controller.isRunning();
+    const int count = selectedForTest().size();
+    m_runButton->setText(running ? QStringLiteral("Stop") : QStringLiteral("Start (%1)").arg(count));
+    m_runButton->setToolTip(running
+            ? QStringLiteral("Stop and show the results so far (Esc)")
+            : QStringLiteral("Benchmark the ticked resolvers (F5)"));
+    m_progress->setVisible(running);
+    m_estimateLabel->setVisible(!running);
+    if (!running) {
+        m_etaLabel->setText(QStringLiteral("Ready"));
+    }
 }
 
 void MainWindow::buildUi()
@@ -1442,10 +931,14 @@ void MainWindow::buildUi()
     m_table->setModel(m_proxy);
     m_table->setSortingEnabled(true);
     m_table->sortByColumn(ResolverModel::MedianColumn, Qt::AscendingOrder);
-    m_table->horizontalHeader()->setStretchLastSection(true);
     m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive);
-    m_table->horizontalHeader()->setSectionResizeMode(ResolverModel::TimelineColumn, QHeaderView::Fixed);
-    m_table->setColumnWidth(ResolverModel::TimelineColumn, 150);
+    m_table->horizontalHeader()->setStretchLastSection(false);
+    m_table->horizontalHeader()->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_table->horizontalHeader(), &QHeaderView::customContextMenuRequested, this, &MainWindow::showHeaderMenu);
+    m_table->setAccessibleName(QStringLiteral("Resolvers and benchmark results"));
+    for (int column : {ResolverModel::MeanColumn, ResolverModel::StddevColumn, ResolverModel::MinColumn, ResolverModel::MaxColumn}) {
+        m_table->setColumnHidden(column, true);
+    }
     m_table->verticalHeader()->setVisible(false);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
@@ -1456,6 +949,14 @@ void MainWindow::buildUi()
     connect(m_table, &QTableView::customContextMenuRequested, this, &MainWindow::showResolverContextMenu);
     connect(m_table, &QTableView::clicked, this, &MainWindow::openTimelineForIndex);
     connect(m_table, &QTableView::doubleClicked, this, &MainWindow::showResolverDetailsForIndex);
+    for (int key : {Qt::Key_Return, Qt::Key_Enter}) {
+        auto* details = new QShortcut(QKeySequence(key), m_table);
+        details->setContext(Qt::WidgetShortcut);
+        connect(details, &QShortcut::activated, this, [this]() { showResolverDetailsForIndex(m_table->currentIndex()); });
+    }
+    auto* copyRows = new QShortcut(QKeySequence::Copy, m_table);
+    copyRows->setContext(Qt::WidgetShortcut);
+    connect(copyRows, &QShortcut::activated, this, &MainWindow::copySelectedRows);
     auto* removeSelectedAction = new QAction(QStringLiteral("Remove Selected Resolvers"), this);
     removeSelectedAction->setShortcut(QKeySequence::Delete);
     removeSelectedAction->setShortcutContext(Qt::WidgetWithChildrenShortcut);
@@ -1503,18 +1004,27 @@ void MainWindow::buildUi()
     m_workspaces->addTab(benchmarkPage, QStringLiteral("Benchmark"));
     m_inspector = new InspectorWidget(m_workspaces);
     m_history = new HistoryWidget(m_workspaces);
+    m_checks = new ChecksWidget(m_workspaces);
     m_workspaces->addTab(m_inspector, QStringLiteral("Inspect"));
+    m_workspaces->addTab(m_checks, QStringLiteral("Checks"));
     m_workspaces->addTab(m_history, QStringLiteral("History"));
     setCentralWidget(m_workspaces);
     connect(m_inspector, &InspectorWidget::addResolverRequested, this, [this]() {
         addResolver();
-        m_inspector->setResolvers(m_model.entries());
     });
     connect(m_inspector, &InspectorWidget::sessionSaved, m_history, &HistoryWidget::refresh);
-    connect(m_inspector, &InspectorWidget::runningChanged, this, [this](bool running) { m_runButton->setEnabled(!running); });
+    connect(m_inspector, &InspectorWidget::runningChanged, this, [this](bool running) {
+        m_runButton->setEnabled(!running);
+        m_checks->setOtherTestRunning(running);
+    });
+    connect(m_checks, &ChecksWidget::runningChanged, this, [this](bool running) {
+        m_runButton->setEnabled(!running);
+        m_inspector->setBenchmarkRunning(running);
+    });
+    connect(m_checks, &ChecksWidget::sessionSaved, m_history, &HistoryWidget::refresh);
     connect(m_history, &HistoryWidget::openRequested, this, &MainWindow::openSession);
     connect(m_workspaces, &QTabWidget::currentChanged, this, [this](int index) {
-        if (index == 2) m_history->refresh();
+        if (m_workspaces->widget(index) == m_history) m_history->refresh();
     });
 
     auto* toolbar = new QToolBar(QStringLiteral("Benchmark"), benchmarkPage);
@@ -1536,23 +1046,32 @@ void MainWindow::buildUi()
     m_runButton = runButton;
     toolbar->addSeparator();
 
+    // The menus live in the toolbar, so register shortcuts with the window too.
+    const auto withShortcut = [this](QAction* action, const QKeySequence& shortcut) {
+        action->setShortcut(shortcut);
+        addAction(action);
+    };
     auto* resolverMenu = new QMenu(toolbar);
-    resolverMenu->addAction(QStringLiteral("Add Resolver"), this, &MainWindow::addResolver);
-    QAction* importAction = resolverMenu->addAction(QStringLiteral("Import"), this, &MainWindow::importResolvers);
+    resolverMenu->setToolTipsVisible(true);
+    withShortcut(resolverMenu->addAction(QStringLiteral("Add Resolver..."), this, &MainWindow::addResolver), QKeySequence::New);
+    QAction* importAction = resolverMenu->addAction(QStringLiteral("Import from File..."), this, &MainWindow::importResolvers);
     importAction->setToolTip(QStringLiteral("Import resolvers from CSV, TSV, Markdown, JSON, or one resolver per line."));
     resolverMenu->addAction(QStringLiteral("Detect System DNS"), this, &MainWindow::detectSystemDns);
-    resolverMenu->addAction(QStringLiteral("Restore Built-ins"), this, &MainWindow::restoreBuiltInResolvers);
+    resolverMenu->addAction(QStringLiteral("Restore Built-in Resolvers"), this, &MainWindow::restoreBuiltInResolvers);
+    resolverMenu->addSeparator();
+    resolverMenu->addAction(QStringLiteral("Tick All"), this, [this]() { m_model.setAllEnabled(true); });
+    resolverMenu->addAction(QStringLiteral("Untick All"), this, [this]() { m_model.setAllEnabled(false); });
     addMenuButton(toolbar, QStringLiteral("Resolvers"), resolverMenu);
 
     auto* resultsMenu = new QMenu(toolbar);
-    resultsMenu->addAction(QStringLiteral("Export"), this, &MainWindow::exportResults);
-    resultsMenu->addAction(QStringLiteral("Copy Results"), this, &MainWindow::cloneResults);
+    withShortcut(resultsMenu->addAction(QStringLiteral("Export to File..."), this, &MainWindow::exportResults), QKeySequence(Qt::CTRL | Qt::Key_E));
+    resultsMenu->addAction(QStringLiteral("Copy as Table..."), this, &MainWindow::cloneResults);
     addMenuButton(toolbar, QStringLiteral("Results"), resultsMenu);
 
     auto* sitesMenu = new QMenu(toolbar);
     sitesMenu->addAction(QStringLiteral("Manage Test Sites..."), this, &MainWindow::showTestSitesDialog);
     sitesMenu->addSeparator();
-    sitesMenu->addAction(QStringLiteral("Import from Browser"), this, &MainWindow::importSitesFromBrowser);
+    sitesMenu->addAction(QStringLiteral("Import from Browser..."), this, &MainWindow::importSitesFromBrowser);
     sitesMenu->addAction(QStringLiteral("Reset Test Sites"), this, &MainWindow::resetTestSites);
     addMenuButton(toolbar, QStringLiteral("Sites"), sitesMenu);
     toolbar->addWidget(new QLabel(QStringLiteral("Show"), this));
@@ -1568,13 +1087,37 @@ void MainWindow::buildUi()
             proxy->setResultFilter(static_cast<ResultFilter>(m_resultFilterCombo->currentData().toInt()));
         }
     });
+    m_resultFilterCombo->setAccessibleName(QStringLiteral("Show results"));
     toolbar->addWidget(m_resultFilterCombo);
-
     toolbar->addSeparator();
+    m_estimateLabel = new QLabel(this);
+    m_estimateLabel->setObjectName(QStringLiteral("benchmarkEstimate"));
+    m_estimateLabel->setContentsMargins(6, 0, 6, 0);
+    m_estimateLabel->setToolTip(QStringLiteral("Estimated from the ticked resolvers and the settings below. Resolvers that do not answer take longer."));
+    toolbar->addWidget(m_estimateLabel);
     toolbar = new QToolBar(QStringLiteral("Test settings"), benchmarkPage);
     toolbar->setMovable(false);
     toolbar->setObjectName(QStringLiteral("benchmarkSettingsToolbar"));
     benchmarkLayout->addWidget(toolbar);
+    m_sessionBanner = new QFrame(benchmarkPage);
+    m_sessionBanner->setObjectName(QStringLiteral("sessionBanner"));
+    m_sessionBanner->setFrameShape(QFrame::StyledPanel);
+    m_sessionBanner->setAutoFillBackground(true);
+    m_sessionBanner->setBackgroundRole(QPalette::AlternateBase);
+    auto* bannerLayout = new QHBoxLayout(m_sessionBanner);
+    m_sessionLabel = new QLabel(m_sessionBanner);
+    m_sessionLabel->setTextFormat(Qt::PlainText);
+    auto* backButton = new QPushButton(QStringLiteral("Back to my setup"), m_sessionBanner);
+    backButton->setObjectName(QStringLiteral("sessionBack"));
+    connect(backButton, &QPushButton::clicked, this, [this]() {
+        if (!m_controller.isRunning()) {
+            leaveSessionView();
+        }
+    });
+    bannerLayout->addWidget(m_sessionLabel, 1);
+    bannerLayout->addWidget(backButton);
+    m_sessionBanner->hide();
+    benchmarkLayout->addWidget(m_sessionBanner);
     benchmarkLayout->addWidget(splitter, 1);
 
     m_ipv4Toggle = new QCheckBox(QStringLiteral("UDP / IPv4"), this);
@@ -1586,29 +1129,41 @@ void MainWindow::buildUi()
     for (QCheckBox* box : {m_ipv4Toggle, m_ipv6Toggle, m_dohToggle, m_dotToggle, m_uncachedToggle}) {
         if (box != m_uncachedToggle) {
             box->setChecked(true);
+            box->setToolTip(QStringLiteral("Show and test %1 resolvers").arg(box->text()));
+            connect(box, &QCheckBox::toggled, this, &MainWindow::updateProtocolFilter);
+        } else {
+            connect(box, &QCheckBox::toggled, this, &MainWindow::updateEstimate);
         }
         toolbar->addWidget(box);
     }
     toolbar->addSeparator();
-    toolbar->addWidget(new QLabel(QStringLiteral("Samples"), this));
+    auto* samplesLabel = new QLabel(QStringLiteral("Samples"), this);
+    toolbar->addWidget(samplesLabel);
     m_sampleSpin = new QSpinBox(this);
     m_sampleSpin->setObjectName(QStringLiteral("benchmarkSamples"));
     m_sampleSpin->setRange(1, 25000);
-    m_sampleSpin->setValue(250);
+    m_sampleSpin->setValue(defaultSampleCount);
+    m_sampleSpin->setToolTip(QStringLiteral("Timed queries per resolver. 50 is enough to tell clearly different resolvers apart; use more for close calls."));
     m_sampleSpin->setMaximumWidth(88);
+    samplesLabel->setBuddy(m_sampleSpin);
+    m_sampleSpin->setAccessibleName(QStringLiteral("Samples"));
     toolbar->addWidget(m_sampleSpin);
 
     toolbar->addSeparator();
-    toolbar->addWidget(new QLabel(QStringLiteral("Passes"), this));
+    auto* passesLabel = new QLabel(QStringLiteral("Passes"), this);
+    toolbar->addWidget(passesLabel);
     m_passSpin = new QSpinBox(this);
     m_passSpin->setRange(1, 5);
     m_passSpin->setValue(1);
     m_passSpin->setToolTip(QStringLiteral("Repeat the same benchmark to check whether rankings are stable."));
     m_passSpin->setMaximumWidth(58);
+    passesLabel->setBuddy(m_passSpin);
+    m_passSpin->setAccessibleName(QStringLiteral("Passes"));
     toolbar->addWidget(m_passSpin);
 
     toolbar->addSeparator();
-    toolbar->addWidget(new QLabel(QStringLiteral("Pacing"), this));
+    auto* pacingLabel = new QLabel(QStringLiteral("Pacing"), this);
+    toolbar->addWidget(pacingLabel);
     m_benchmarkProfileCombo = new QComboBox(this);
     m_benchmarkProfileCombo->addItem(QStringLiteral("Conservative"), static_cast<int>(BenchmarkProfile::Conservative));
     m_benchmarkProfileCombo->addItem(QStringLiteral("Home / Wi-Fi"), static_cast<int>(BenchmarkProfile::HomeWifi));
@@ -1617,10 +1172,13 @@ void MainWindow::buildUi()
     m_benchmarkProfileCombo->addItem(QStringLiteral("Custom"), static_cast<int>(BenchmarkProfile::Custom));
     m_benchmarkProfileCombo->setToolTip(QStringLiteral("Chooses the default delay between queries for the network environment."));
     m_benchmarkProfileCombo->setMaximumWidth(130);
+    pacingLabel->setBuddy(m_benchmarkProfileCombo);
+    m_benchmarkProfileCombo->setAccessibleName(QStringLiteral("Pacing"));
     toolbar->addWidget(m_benchmarkProfileCombo);
 
     toolbar->addSeparator();
-    toolbar->addWidget(new QLabel(QStringLiteral("Delay"), this));
+    auto* delayLabel = new QLabel(QStringLiteral("Delay"), this);
+    toolbar->addWidget(delayLabel);
     m_delaySpin = new QSpinBox(this);
     m_delaySpin->setObjectName(QStringLiteral("benchmarkDelay"));
     m_delaySpin->setRange(0, 5000);
@@ -1628,6 +1186,8 @@ void MainWindow::buildUi()
     m_delaySpin->setSuffix(QStringLiteral(" ms"));
     m_delaySpin->setToolTip(QStringLiteral("Global delay between round-robin queries."));
     m_delaySpin->setMaximumWidth(92);
+    delayLabel->setBuddy(m_delaySpin);
+    m_delaySpin->setAccessibleName(QStringLiteral("Delay"));
     toolbar->addWidget(m_delaySpin);
 
     const int wiredProfileIndex = m_benchmarkProfileCombo->findData(static_cast<int>(BenchmarkProfile::WiredLan));
@@ -1637,12 +1197,15 @@ void MainWindow::buildUi()
     });
     connect(m_delaySpin, &QSpinBox::valueChanged, this, [this]() {
         markBenchmarkProfileCustom();
+        updateEstimate();
     });
+    connect(m_sampleSpin, &QSpinBox::valueChanged, this, &MainWindow::updateEstimate);
+    connect(m_passSpin, &QSpinBox::valueChanged, this, &MainWindow::updateEstimate);
 
     m_progress = new QProgressBar(this);
     m_progress->setRange(0, 100);
     m_progress->setValue(0);
-    m_etaLabel = new QLabel(QStringLiteral("0/0 queries | ETA: -"), this);
+    m_etaLabel = new QLabel(QStringLiteral("Ready"), this);
     m_verboseLogToggle = new QCheckBox(QStringLiteral("Verbose Log"), this);
     m_verboseLogToggle->setToolTip(QStringLiteral("Log every query and response. Leave off for smoother large benchmarks."));
     statusBar()->addPermanentWidget(m_verboseLogToggle);
@@ -1654,9 +1217,203 @@ void MainWindow::buildUi()
     statusBar()->addPermanentWidget(m_etaLabel);
     statusBar()->addPermanentWidget(m_progress, 1);
 
+    // Keep Inspect and Checks in step with every change to the resolver list.
+    m_catalogTimer = new QTimer(this);
+    m_catalogTimer->setSingleShot(true);
+    m_catalogTimer->setInterval(0);
+    connect(m_catalogTimer, &QTimer::timeout, this, &MainWindow::syncCatalog);
+    for (auto signal : {&QAbstractItemModel::rowsInserted, &QAbstractItemModel::rowsRemoved}) {
+        connect(&m_model, signal, m_catalogTimer, qOverload<>(&QTimer::start));
+    }
+    connect(&m_model, &QAbstractItemModel::modelReset, m_catalogTimer, qOverload<>(&QTimer::start));
+    connect(&m_model, &QAbstractItemModel::dataChanged, this, [this]() {
+        if (!m_controller.isRunning()) {
+            updateEstimate();
+        }
+    });
+
     menuBar()->hide();
+    addShortcuts();
     applyToolbarTheme();
     updateRunAction();
+}
+
+void MainWindow::addShortcuts()
+{
+    const auto add = [this](const QKeySequence& key, auto action) {
+        connect(new QShortcut(key, this), &QShortcut::activated, this, action);
+    };
+    add(QKeySequence(Qt::Key_F5), [this]() {
+        if (m_controller.isRunning() || m_inspector->isRunning() || m_checks->isRunning()) {
+            return;
+        }
+        if (m_workspaces->currentWidget() == m_inspector) {
+            m_inspector->start();
+        } else if (m_workspaces->currentWidget() == m_checks) {
+            m_checks->start();
+        } else if (m_workspaces->currentWidget() != m_history) {
+            startBenchmark();
+        }
+    });
+    add(QKeySequence(Qt::Key_Escape), [this]() {
+        if (m_controller.isRunning()) {
+            stopBenchmark();
+        }
+        m_inspector->stop();
+        m_checks->stop();
+    });
+    for (int i = 0; i < m_workspaces->count(); ++i) {
+        const QKeySequence key(Qt::CTRL | static_cast<Qt::Key>(Qt::Key_1 + i));
+        add(key, [this, i]() { m_workspaces->setCurrentIndex(i); });
+        m_workspaces->setTabToolTip(i, key.toString(QKeySequence::NativeText));
+    }
+}
+
+void MainWindow::syncCatalog()
+{
+    const QList<ResolverEntry> entries = ownEntries();
+    m_inspector->setResolvers(entries);
+    m_checks->setResolvers(entries);
+    updateEstimate();
+}
+
+QList<ResolverEntry> MainWindow::selectedForTest() const
+{
+    const auto shown = [this](ResolverProtocol protocol) {
+        switch (protocol) {
+        case ResolverProtocol::IPv4:
+            return m_ipv4Toggle->isChecked();
+        case ResolverProtocol::IPv6:
+            return m_ipv6Toggle->isChecked();
+        case ResolverProtocol::DoH:
+            return m_dohToggle->isChecked();
+        case ResolverProtocol::DoT:
+            return m_dotToggle->isChecked();
+        }
+        return true;
+    };
+    QList<ResolverEntry> result;
+    for (const ResolverEntry& entry : ownEntries()) {
+        if (entry.enabled && shown(entry.protocol)) {
+            result.push_back(entry);
+        }
+    }
+    return result;
+}
+
+void MainWindow::updateEstimate()
+{
+    if (m_controller.isRunning()) {
+        return;
+    }
+    const QList<ResolverEntry> selected = selectedForTest();
+    const qint64 queries = static_cast<qint64>(m_passSpin->value())
+        * BenchmarkController::plannedQueryCount(selected, m_sampleSpin->value(), loadDomains().size(), true, m_uncachedToggle->isChecked());
+    m_estimateLabel->setText(selected.isEmpty()
+            ? QStringLiteral("Tick at least one resolver to test")
+            : QStringLiteral("About %1 for %2 queries").arg(
+                  formatDuration(queries * (m_delaySpin->value() + typicalResponseMs)), locale().toString(queries)));
+    updateRunAction();
+}
+
+void MainWindow::updateProtocolFilter()
+{
+    QSet<int> hidden;
+    if (!m_viewingSession) {
+        const std::initializer_list<std::pair<QCheckBox*, ResolverProtocol>> toggles = {
+            {m_ipv4Toggle, ResolverProtocol::IPv4},
+            {m_ipv6Toggle, ResolverProtocol::IPv6},
+            {m_dohToggle, ResolverProtocol::DoH},
+            {m_dotToggle, ResolverProtocol::DoT},
+        };
+        for (const auto& [toggle, protocol] : toggles) {
+            if (!toggle->isChecked()) {
+                hidden.insert(static_cast<int>(protocol));
+            }
+        }
+    }
+    static_cast<PinnedSortProxyModel*>(m_proxy)->setHiddenProtocols(hidden);
+    updateEstimate();
+}
+
+void MainWindow::showHeaderMenu(const QPoint& position)
+{
+    QMenu menu(this);
+    for (int column = ResolverModel::AddressColumn; column < ResolverModel::ColumnCount; ++column) {
+        QAction* action = menu.addAction(m_model.headerData(column, Qt::Horizontal).toString());
+        action->setCheckable(true);
+        action->setChecked(!m_table->isColumnHidden(column));
+        connect(action, &QAction::toggled, this, [this, column](bool shown) { m_table->setColumnHidden(column, !shown); });
+    }
+    menu.exec(m_table->horizontalHeader()->mapToGlobal(position));
+}
+
+void MainWindow::copySelectedRows()
+{
+    QList<int> rows;
+    for (const QModelIndex& index : m_table->selectionModel()->selectedRows()) {
+        rows << index.row();
+    }
+    std::sort(rows.begin(), rows.end());
+    QStringList lines;
+    for (int row : std::as_const(rows)) {
+        QStringList cells;
+        for (int column = ResolverModel::DisplayNameColumn; column < ResolverModel::ColumnCount; ++column) {
+            if (!m_table->isColumnHidden(column) && column != ResolverModel::TimelineColumn) {
+                cells << m_proxy->index(row, column).data(Qt::DisplayRole).toString();
+            }
+        }
+        lines << cells.join(QLatin1Char('\t'));
+    }
+    if (!lines.isEmpty()) {
+        QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
+    }
+}
+
+ResolverEntry MainWindow::entryForIndex(const QModelIndex& proxyIndex) const
+{
+    const QList<ResolverEntry> entries = m_model.entries();
+    const int row = m_proxy->mapToSource(proxyIndex).row();
+    return row >= 0 && row < entries.size() ? entries.at(row) : ResolverEntry();
+}
+
+QJsonObject MainWindow::currentConfig() const
+{
+    return {{"samples", m_sampleSpin->value()}, {"passes", m_passSpin->value()}, {"delayMs", m_delaySpin->value()},
+        {"domains", QJsonArray::fromStringList(loadDomains())}, {"randomNames", m_uncachedToggle->isChecked()}};
+}
+
+void MainWindow::enterSessionView(const QList<ResolverEntry>& entries, const QString& message)
+{
+    if (!m_viewingSession) {
+        m_ownEntries = m_model.entries();
+        m_ownRun = m_run;
+        m_viewingSession = true;
+    }
+    m_model.clear();
+    m_model.addResolvers(entries);
+    m_sessionLabel->setText(message);
+    m_sessionBanner->show();
+    updateProtocolFilter();
+}
+
+void MainWindow::leaveSessionView()
+{
+    if (!m_viewingSession) {
+        return;
+    }
+    m_viewingSession = false;
+    m_model.clear();
+    m_model.addResolvers(m_ownEntries);
+    m_ownEntries.clear();
+    m_run = m_ownRun;
+    m_sessionBanner->hide();
+    updateProtocolFilter();
+    if (m_run.ids.isEmpty()) {
+        m_resultsTab->setMessage(QStringLiteral("No benchmark has been run yet."));
+    } else {
+        updateConclusions();
+    }
 }
 
 void MainWindow::connectController()
@@ -1683,10 +1440,24 @@ void MainWindow::finishStartup()
 {
     detectSystemDns();
     addBuiltInResolvers();
-    m_inspector->setResolvers(m_model.entries());
+    for (const ResolverEntry& entry : m_model.entries()) {
+        if (m_unselectedIds.contains(entry.id)) {
+            m_model.setResolverEnabled(entry.id, false);
+        }
+        if (m_pinnedIds.contains(entry.id) || m_unpinnedIds.contains(entry.id)) {
+            m_model.setPinned(entry.id, m_pinnedIds.contains(entry.id));
+        }
+    }
+    syncCatalog();
     m_table->resizeColumnsToContents();
-    m_table->horizontalHeader()->setSectionResizeMode(ResolverModel::TimelineColumn, QHeaderView::Fixed);
-    m_table->setColumnWidth(ResolverModel::TimelineColumn, 150);
+    // Leave room for results, and keep long DoH URLs from pushing them away.
+    const std::initializer_list<std::pair<int, int>> minimumWidths = {
+        {ResolverModel::MedianColumn, 140}, {ResolverModel::P90Column, 85}, {ResolverModel::StatusColumn, 115},
+        {ResolverModel::TimelineColumn, 150}};
+    for (const auto& [column, width] : minimumWidths) {
+        m_table->setColumnWidth(column, std::max(width, m_table->columnWidth(column)));
+    }
+    m_table->setColumnWidth(ResolverModel::AddressColumn, std::min(220, m_table->columnWidth(ResolverModel::AddressColumn)));
 }
 
 void MainWindow::finishBenchmarkRun()
@@ -1694,6 +1465,7 @@ void MainWindow::finishBenchmarkRun()
     applyRepeatedPassAggregates();
     saveBenchmarkSession();
     m_inspector->setBenchmarkRunning(false);
+    m_checks->setOtherTestRunning(false);
     findChild<QToolBar*>(QStringLiteral("benchmarkSettingsToolbar"))->setEnabled(true);
     m_currentPass = 0;
     m_repeatRunEntries.clear();
@@ -1710,11 +1482,13 @@ void MainWindow::applyRepeatedPassAggregates()
     if (m_requestedPasses <= 1) {
         return;
     }
+    // After a stop, one completed pass is worth more than a fragment of the next.
+    const int requiredPasses = m_run.stopped ? 1 : 2;
 
     for (const ResolverEntry& entry : std::as_const(m_repeatRunEntries)) {
         const QVector<QVector<ResolverSamplePoint>> passSamples = m_repeatPassSamples.value(entry.id);
         const QVector<Statistics> passStats = m_repeatPassStats.value(entry.id);
-        if (passSamples.size() < 2 || passStats.size() < 2) {
+        if (passSamples.size() < requiredPasses || passStats.size() < requiredPasses) {
             continue;
         }
 
@@ -1745,31 +1519,28 @@ void MainWindow::startBenchmarkPass(bool resetRuntimeState)
 
     m_pendingResolverUpdates.clear();
     m_pendingStatusUpdates.clear();
-    m_progress->setValue(0);
     const QString passText = m_requestedPasses > 1
         ? QStringLiteral(" pass %1/%2").arg(m_currentPass).arg(m_requestedPasses)
         : QString();
     appendLogLine(QStringLiteral("Starting benchmark%1.").arg(passText));
     m_controller.setVerboseLogging(m_verboseLogToggle->isChecked());
-    const bool primeCache = m_requestedPasses <= 1 || m_currentPass <= 1;
     const QJsonObject config = m_benchmarkSession["config"].toObject();
     QStringList domains;
     for (const auto& v : config["domains"].toArray()) domains << v.toString();
-    m_controller.start(m_repeatRunEntries, config["samples"].toInt(), config["delayMs"].toInt(), domains, primeCache, config["randomNames"].toBool());
+    m_controller.start(m_repeatRunEntries, config["samples"].toInt(), config["delayMs"].toInt(), domains, true, config["randomNames"].toBool());
     updateRunAction();
 }
 
-void MainWindow::beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const QString& summary, const QString& logLine, bool resetAllRuntimeState)
+void MainWindow::beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const QJsonObject& config, bool resetAllRuntimeState)
 {
-    if (m_inspector->isRunning()) {
-        statusBar()->showMessage(QStringLiteral("Stop the inspection before starting a benchmark."), 5000);
+    if (m_inspector->isRunning() || m_checks->isRunning()) {
+        statusBar()->showMessage(QStringLiteral("Stop the active test before starting a benchmark."), 5000);
         return;
     }
-    m_runStopped = false;
-    m_benchmarkSession = SessionStore::create(QStringLiteral("benchmark"), QStringLiteral("Benchmark · %1 resolvers").arg(runEntries.size()),
-        {{"samples", m_sampleSpin->value()}, {"passes", m_passSpin->value()}, {"delayMs", m_delaySpin->value()},
-         {"domains", QJsonArray::fromStringList(loadDomains())}, {"randomNames", m_uncachedToggle->isChecked()}});
+    const int passes = config["passes"].toInt(1);
+    m_benchmarkSession = SessionStore::create(QStringLiteral("benchmark"), QStringLiteral("Benchmark · %1 resolvers").arg(runEntries.size()), config);
     m_inspector->setBenchmarkRunning(true);
+    m_checks->setOtherTestRunning(true);
     findChild<QToolBar*>(QStringLiteral("benchmarkSettingsToolbar"))->setEnabled(false);
     m_modelFlushTimer->stop();
     m_pendingResolverUpdates.clear();
@@ -1781,15 +1552,15 @@ void MainWindow::beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const
     m_repeatPassStatuses.clear();
     m_repeatDnssecSeen.clear();
     m_repeatRunEntries = runEntries;
-    m_requestedPasses = m_passSpin->value();
+    m_requestedPasses = passes;
     m_currentPass = 1;
-    m_currentRunIds.clear();
+    m_run = {{}, false, config["samples"].toInt(), passes};
     for (const ResolverEntry& entry : runEntries) {
-        m_currentRunIds.insert(entry.id);
+        m_run.ids.insert(entry.id);
     }
 
     if (auto* proxy = dynamic_cast<PinnedSortProxyModel*>(m_proxy)) {
-        proxy->setCombinedRanking(m_uncachedToggle->isChecked());
+        proxy->setCombinedRanking(config["randomNames"].toBool());
     }
 
     m_proxy->setDynamicSortFilter(false);
@@ -1797,18 +1568,23 @@ void MainWindow::beginBenchmarkRun(const QList<ResolverEntry>& runEntries, const
         m_model.resetRuntimeState();
     } else {
         for (const ResolverEntry& entry : std::as_const(runEntries)) {
-            m_model.setResolverEnabled(entry.id, true);
             m_model.resetRuntimeState(entry.id);
         }
     }
     m_progress->setValue(0);
-    m_resultsTab->setSummary(summary);
-    appendLogLine(logLine);
+    m_resultsTab->setMessage(runEntries.size() == 1
+            ? QStringLiteral("Benchmarking %1...").arg(runEntries.first().effectiveName())
+            : QStringLiteral("Benchmarking %1 resolvers...").arg(runEntries.size()));
+    appendLogLine(QStringLiteral("Preparing benchmark of %1 resolver(s), %2 pass(es).").arg(runEntries.size()).arg(passes));
     startBenchmarkPass(false);
 }
 
 void MainWindow::detectSystemDns()
 {
+    if (m_controller.isRunning()) {
+        return;
+    }
+    leaveSessionView();
     const std::unique_ptr<SystemDnsDetector> detector = createSystemDnsDetector();
     if (!detector) {
         appendLogLine(QStringLiteral("System DNS detection is not implemented for this platform yet."));
@@ -1841,24 +1617,41 @@ void MainWindow::addBuiltInResolvers()
 
 void MainWindow::restoreBuiltInResolvers()
 {
+    if (m_controller.isRunning()) {
+        return;
+    }
+    leaveSessionView();
     m_hiddenBuiltInResolverIds.clear();
     addBuiltInResolvers();
 }
 
 void MainWindow::addResolver()
 {
+    if (m_controller.isRunning()) {
+        QMessageBox::information(this, QStringLiteral("Benchmark Running"), QStringLiteral("Stop the current benchmark before adding resolvers."));
+        return;
+    }
     AddResolverDialog dialog(this);
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
 
     const ResolverEntry entry = dialog.resolver();
+    if (m_controller.isRunning()) {
+        return;
+    }
+    leaveSessionView();
     if (m_model.find(entry.id)) {
         QMessageBox::information(this, QStringLiteral("Resolver Exists"), QStringLiteral("That resolver is already in the list."));
         return;
     }
     m_model.addResolver(entry);
-    m_inspector->setResolvers(m_model.entries());
+    saveSettings();
+    const QModelIndex added = m_proxy->mapFromSource(m_model.index(m_model.rowCount() - 1, ResolverModel::DisplayNameColumn));
+    if (added.isValid()) {
+        m_table->selectRow(added.row());
+        m_table->scrollTo(added);
+    }
 }
 
 void MainWindow::importResolvers()
@@ -1883,7 +1676,8 @@ void MainWindow::importResolvers()
         return;
     }
 
-    ImportResult import = parseResolverImport(file.readAll());
+    leaveSessionView();
+    const ResolverImport::Result import = ResolverImport::parse(file.readAll());
     QSet<QString> seen;
     for (const ResolverEntry& entry : m_model.entries()) {
         seen.insert(entry.id);
@@ -1905,7 +1699,7 @@ void MainWindow::importResolvers()
         m_model.addResolvers(toAdd);
     }
 
-    m_inspector->setResolvers(m_model.entries());
+    saveSettings();
     appendLogLine(QStringLiteral("Imported %1 resolver(s) from %2. Skipped %3 invalid row(s), %4 duplicate(s).")
         .arg(toAdd.size())
         .arg(QFileInfo(path).fileName())
@@ -1929,27 +1723,17 @@ void MainWindow::startBenchmark()
         return;
     }
 
-    m_model.setProtocolEnabled(ResolverProtocol::IPv4, m_ipv4Toggle->isChecked());
-    m_model.setProtocolEnabled(ResolverProtocol::IPv6, m_ipv6Toggle->isChecked());
-    m_model.setProtocolEnabled(ResolverProtocol::DoH, m_dohToggle->isChecked());
-    m_model.setProtocolEnabled(ResolverProtocol::DoT, m_dotToggle->isChecked());
-    const QList<ResolverEntry> runEntries = m_model.enabledEntries();
-    if (runEntries.isEmpty()) {
-        QMessageBox::information(this, QStringLiteral("No Resolvers"), QStringLiteral("No resolvers are enabled for this benchmark."));
+    if (m_inspector->isRunning() || m_checks->isRunning()) {
+        statusBar()->showMessage(QStringLiteral("Stop the active test before starting a benchmark."), 5000);
         return;
     }
-    beginBenchmarkRun(
-        runEntries,
-        m_passSpin->value() > 1
-            ? QStringLiteral("Benchmark running (%1 passes)...").arg(m_passSpin->value())
-            : QStringLiteral("Benchmark running..."),
-        QStringLiteral("Preparing benchmark."),
-        true);
-}
-
-void MainWindow::startBenchmarkForResolver(const ResolverEntry& entry)
-{
-    startBenchmarkForResolvers({entry});
+    leaveSessionView();
+    const QList<ResolverEntry> runEntries = selectedForTest();
+    if (runEntries.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("No Resolvers"), QStringLiteral("Tick at least one resolver in the Test column, and make sure its protocol is ticked above the list."));
+        return;
+    }
+    beginBenchmarkRun(runEntries, currentConfig(), true);
 }
 
 void MainWindow::startBenchmarkForResolvers(const QList<ResolverEntry>& entries)
@@ -1976,20 +1760,12 @@ void MainWindow::startBenchmarkForResolvers(const QList<ResolverEntry>& entries)
         return;
     }
 
-    beginBenchmarkRun(
-        runEntries,
-        runEntries.size() == 1
-            ? QStringLiteral("Benchmark running for %1...").arg(runEntries.first().effectiveName())
-            : QStringLiteral("Benchmark running for %1 selected resolvers...").arg(runEntries.size()),
-        runEntries.size() == 1
-            ? QStringLiteral("Starting single-resolver benchmark for %1.").arg(runEntries.first().effectiveName())
-            : QStringLiteral("Starting selected-resolver benchmark for %1 resolvers.").arg(runEntries.size()),
-        false);
+    beginBenchmarkRun(runEntries, currentConfig(), false);
 }
 
 void MainWindow::stopBenchmark()
 {
-    m_runStopped = true;
+    m_run.stopped = true;
     while (!m_pendingResolverUpdates.isEmpty() || !m_pendingStatusUpdates.isEmpty()) flushPendingModelUpdates();
     const QList<ResolverEntry> stoppedEntries = m_repeatRunEntries;
     m_currentPass = 0;
@@ -1997,7 +1773,10 @@ void MainWindow::stopBenchmark()
     m_pendingResolverUpdates.clear();
     m_modelFlushTimer->stop();
     for (const ResolverEntry& entry : stoppedEntries) {
-        m_model.updateStatus(entry.id, ResolverStatus::Stopped);
+        const ResolverEntry* measured = m_model.find(entry.id);
+        if (measured && measured->status != ResolverStatus::Sidelined) {
+            m_model.updateStatus(entry.id, ResolverStatus::Stopped);
+        }
     }
     m_controller.stop();
     updateRunAction();
@@ -2217,6 +1996,25 @@ void MainWindow::showResolverContextMenu(const QPoint& position)
             showResolverDetailsForIndex(m_proxy->mapFromSource(detailIndex));
         }
     });
+    QAction* timelineAction = menu.addAction(QStringLiteral("Show Timeline"), this, [this, entry]() { openTimelineChartDialog(this, entry); });
+    timelineAction->setEnabled(!entry.samples.isEmpty());
+    menu.addSeparator();
+    QAction* testAction = menu.addAction(QStringLiteral("Include in Test"), this, [this, selectedEntries](bool checked) {
+        for (const ResolverEntry& selectedEntry : selectedEntries) {
+            m_model.setResolverEnabled(selectedEntry.id, checked);
+        }
+    });
+    testAction->setCheckable(true);
+    testAction->setChecked(entry.enabled);
+    testAction->setEnabled(!m_viewingSession);
+    QAction* pinAction = menu.addAction(QStringLiteral("Keep at Top"), this, [this, selectedEntries](bool checked) {
+        for (const ResolverEntry& selectedEntry : selectedEntries) {
+            m_model.setPinned(selectedEntry.id, checked);
+        }
+    });
+    pinAction->setCheckable(true);
+    pinAction->setChecked(entry.pinned);
+    menu.addSeparator();
     const int selectedRowCount = selectedEntries.size();
     QAction* removeAction = menu.addAction(selectedRowCount > 1
             ? QStringLiteral("Remove Selected Resolvers (%1)").arg(selectedRowCount)
@@ -2225,7 +2023,7 @@ void MainWindow::showResolverContextMenu(const QPoint& position)
         [this]() {
             removeSelectedResolvers();
     });
-    removeAction->setEnabled(!m_controller.isRunning());
+    removeAction->setEnabled(!m_controller.isRunning() && !m_viewingSession);
     menu.addSeparator();
     menu.addAction(QStringLiteral("Copy Address"), this, [address]() {
         QApplication::clipboard()->setText(address);
@@ -2246,16 +2044,25 @@ void MainWindow::removeSelectedResolvers()
         return;
     }
 
+    if (m_viewingSession) {
+        statusBar()->showMessage(QStringLiteral("Go back to your setup to remove resolvers."), 5000);
+        return;
+    }
+
     QModelIndexList selectedRows = m_table->selectionModel()->selectedRows();
     if (selectedRows.isEmpty()) {
         return;
     }
 
-    if (selectedRows.size() > 1) {
+    // Built-in and system resolvers can be restored from the menu; others cannot.
+    const ResolverEntry first = entryForIndex(selectedRows.first());
+    if (selectedRows.size() > 1 || (!first.builtInResolver && !first.systemResolver)) {
         const QMessageBox::StandardButton answer = QMessageBox::question(
             this,
             QStringLiteral("Remove Resolvers"),
-            QStringLiteral("Remove %1 selected resolvers?").arg(selectedRows.size()));
+            selectedRows.size() > 1
+                ? QStringLiteral("Remove %1 selected resolvers?").arg(selectedRows.size())
+                : QStringLiteral("Remove %1?").arg(first.effectiveName()));
         if (answer != QMessageBox::Yes) {
             return;
         }
@@ -2277,6 +2084,7 @@ void MainWindow::removeSelectedResolvers()
     }
 
     m_model.removeRowsByIndexes(sourceRows);
+    saveSettings();
 }
 
 void MainWindow::openTimelineForIndex(const QModelIndex& proxyIndex)
@@ -2583,224 +2391,33 @@ void MainWindow::appendLogLine(const QString& line)
 
 void MainWindow::updateProgress(int completed, int total, qint64 elapsedMs)
 {
-    m_progress->setRange(0, total == 0 ? 1 : total);
-    m_progress->setValue(completed);
+    // Each pass has the same number of queries, so report the run as a whole.
+    const int pass = std::max(1, m_currentPass);
+    const qint64 overallTotal = static_cast<qint64>(total) * m_requestedPasses;
+    const qint64 overallCompleted = static_cast<qint64>(total) * (pass - 1) + completed;
+    m_progress->setRange(0, 1000);
+    m_progress->setValue(overallTotal == 0 ? 0 : static_cast<int>(overallCompleted * 1000 / overallTotal));
 
-    QString eta = QStringLiteral("-");
-    if (completed > 0 && total > completed) {
-        const qint64 etaMs = (elapsedMs / completed) * (total - completed);
-        eta = QStringLiteral("%1s").arg((etaMs + 999) / 1000);
+    QString text = m_requestedPasses > 1 ? QStringLiteral("Pass %1 of %2 · ").arg(pass).arg(m_requestedPasses) : QString();
+    text += QStringLiteral("%1 of %2 queries").arg(locale().toString(overallCompleted), locale().toString(overallTotal));
+    if (completed > 0 && overallCompleted < overallTotal) {
+        text += QStringLiteral(" · about %1 left").arg(formatDuration(elapsedMs * (overallTotal - overallCompleted) / completed));
     }
-    m_etaLabel->setText(QStringLiteral("%1/%2 queries | ETA: %3").arg(completed).arg(total).arg(eta));
+    m_etaLabel->setText(text);
 }
 
 void MainWindow::updateConclusions()
 {
-    const QList<ResolverEntry> entries = m_model.entries();
-    QList<ResolverEntry> finished;
-    QList<ResolverEntry> reliableFinished;
-    QList<ResolverEntry> sidelined;
-    ResolverEntry stable;
-    ResolverEntry system;
-    bool hasStable = false;
-    bool hasSystem = false;
-    int dohTotal = 0;
-    int dohFinished = 0;
-    QStringList unreliable;
-    QStringList latencyOutliers;
-    QStringList dnssecAdSeen;
-
-    for (const ResolverEntry& entry : entries) {
-        if (!m_currentRunIds.isEmpty() && !m_currentRunIds.contains(entry.id)) {
-            continue;
-        }
-        if (entry.protocol == ResolverProtocol::DoH && entry.enabled) {
-            ++dohTotal;
-        }
-        if (entry.status == ResolverStatus::Sidelined) {
-            sidelined.push_back(entry);
-            if (entry.systemResolver && !hasSystem) {
-                system = entry;
-                hasSystem = true;
-            }
-            continue;
-        }
-        if (entry.status != ResolverStatus::Finished || !entry.stats.hasSamples()) {
-            continue;
-        }
-        if (entry.protocol == ResolverProtocol::DoH) {
-            ++dohFinished;
-        }
-        finished.push_back(entry);
-        if (!hasStable || entry.stats.stddevMs < stable.stats.stddevMs) {
-            stable = entry;
-            hasStable = true;
-        }
-        if (entry.systemResolver && !hasSystem) {
-            system = entry;
-            hasSystem = true;
-        }
-        if (resolverHasLatencyOutliers(entry)) {
-            latencyOutliers.push_back(QStringLiteral("%1 (max %2 ms)").arg(entry.effectiveName()).arg(entry.stats.maxMs, 0, 'f', 1));
-        }
-        if (entry.dnssecAuthenticatedDataSeen) {
-            dnssecAdSeen.push_back(entry.effectiveName());
+    QList<ResolverEntry> entries;
+    for (const ResolverEntry& entry : m_model.entries()) {
+        if (m_run.ids.contains(entry.id)) {
+            entries.push_back(entry);
         }
     }
-
-    const ResultRanking ranking = rankResolverResults(finished);
-    finished = ranking.ordered;
-    for (const ResolverEntry& entry : finished) {
-        const ResultRankingMetrics metrics = resultRankingMetrics(entry, ranking.mode);
-        if (metrics.reliable) {
-            reliableFinished.push_back(entry);
-        } else if (metrics.lossPercent > 1.0) {
-            unreliable.push_back(QStringLiteral("%1 (%2% ranked-query failures)")
-                                     .arg(entry.effectiveName())
-                                     .arg(metrics.lossPercent, 0, 'f', 1));
-        }
+    m_resultsTab->setSummary(summarizeResults(entries, {m_run.stopped, m_run.samples, m_run.passes}));
+    if (auto* proxy = dynamic_cast<PinnedSortProxyModel*>(m_proxy)) {
+        proxy->setCombinedRanking(resultRankingMode(entries) == ResultRankingMode::CachedAndUncached);
     }
-
-    QStringList lines;
-    if (!finished.isEmpty()) {
-        lines << QStringLiteral("Ranking basis: %1.").arg(resultRankingBasis(ranking.mode));
-    }
-    if (!reliableFinished.isEmpty()) {
-        const ResolverEntry& recommended = reliableFinished.first();
-        const ResultRankingMetrics metrics = resultRankingMetrics(recommended, ranking.mode);
-        if (ranking.hasIndistinguishableLeaders()) {
-            QStringList leaders;
-            for (const ResolverEntry& entry : reliableFinished) {
-                if (!ranking.leaderIds.contains(entry.id)) {
-                    continue;
-                }
-                const ResultRankingMetrics leaderMetrics = resultRankingMetrics(entry, ranking.mode);
-                leaders << QStringLiteral("%1 (%2 ms)")
-                               .arg(entry.effectiveName())
-                               .arg(leaderMetrics.scoreMs, 0, 'f', 1);
-            }
-            lines << QStringLiteral("No single fastest resolver: %1 are indistinguishable within measurement variation. The %2 ms score gap is within the %3 ms variation/uncertainty margin.")
-                         .arg(leaders.join(QStringLiteral(", ")))
-                         .arg(ranking.leaderGapMs, 0, 'f', 2)
-                         .arg(ranking.leaderUncertaintyMs, 0, 'f', 2);
-        } else {
-            lines << QStringLiteral("Fastest reliable resolver: %1, ranking score %2 ms, ranking p90 %3 ms.")
-                         .arg(recommended.effectiveName())
-                         .arg(metrics.scoreMs, 0, 'f', 1)
-                         .arg(metrics.p90ScoreMs, 0, 'f', 1);
-        }
-    } else if (!finished.isEmpty()) {
-        lines << QStringLiteral("No reliable resolver completed all measurements required by the ranking basis.");
-    }
-    if (hasStable) {
-        lines << QStringLiteral("Most stable cached responses: %1, stddev %2 ms.").arg(stable.effectiveName()).arg(stable.stats.stddevMs, 0, 'f', 1);
-    }
-    if (!unreliable.isEmpty()) {
-        lines << QStringLiteral("Resolvers with failed queries: %1.").arg(unreliable.join(QStringLiteral(", ")));
-    }
-    if (!latencyOutliers.isEmpty()) {
-        lines << QStringLiteral("Resolvers with latency outliers but no failed queries: %1.").arg(latencyOutliers.join(QStringLiteral(", ")));
-    }
-    if (!dnssecAdSeen.isEmpty()) {
-        lines << QStringLiteral("DNSSEC AD bit observed from: %1.").arg(dnssecAdSeen.join(QStringLiteral(", ")));
-    }
-    if (hasSystem && system.status == ResolverStatus::Finished && !reliableFinished.isEmpty()) {
-        const ResolverEntry& recommended = reliableFinished.first();
-        if (ranking.leaderIds.contains(system.id) && ranking.hasIndistinguishableLeaders()) {
-            lines << QStringLiteral("System DNS is among the leaders that are indistinguishable within measurement variation.");
-        } else if (system.id == recommended.id) {
-            lines << QStringLiteral("System DNS is the fastest reliable measured resolver.");
-        } else {
-            const ResultRankingMetrics systemMetrics = resultRankingMetrics(system, ranking.mode);
-            const ResultRankingMetrics recommendedMetrics = resultRankingMetrics(recommended, ranking.mode);
-            if (systemMetrics.reliable) {
-                lines << QStringLiteral("System DNS ranking score is %1 ms slower than the leading reliable alternative.")
-                             .arg(systemMetrics.scoreMs - recommendedMetrics.scoreMs, 0, 'f', 1);
-            } else {
-                lines << QStringLiteral("System DNS was not eligible for recommendation because its ranked-query failures exceeded 1% or a required measurement had no successful response.");
-            }
-        }
-    } else if (hasSystem && system.status == ResolverStatus::Sidelined) {
-        lines << QStringLiteral("System DNS was sidelined during warm-up; it did not answer at least 3 of 10 reachability probes.");
-    }
-
-    if (!reliableFinished.isEmpty()) {
-        QStringList top;
-        const int topCount = std::min(5, static_cast<int>(reliableFinished.size()));
-        for (int i = 0; i < topCount; ++i) {
-            const ResolverEntry& entry = reliableFinished.at(i);
-            const ResultRankingMetrics metrics = resultRankingMetrics(entry, ranking.mode);
-            top << QStringLiteral("%1. %2: score %3 ms, ranking p90 %4 ms")
-                       .arg(ranking.ranks.value(entry.id, i + 1))
-                       .arg(entry.effectiveName())
-                       .arg(metrics.scoreMs, 0, 'f', 1)
-                       .arg(metrics.p90ScoreMs, 0, 'f', 1);
-        }
-        lines << QStringLiteral("Top reliable performers:\n%1").arg(top.join(QStringLiteral("\n")));
-    }
-
-    QStringList consistencyLines;
-    for (const ResolverEntry& entry : reliableFinished) {
-        const QVector<Statistics> passStats = m_repeatPassStats.value(entry.id);
-        if (passStats.size() < 2) {
-            continue;
-        }
-        double minMedian = std::numeric_limits<double>::max();
-        double maxMedian = 0.0;
-        double maxLoss = 0.0;
-        for (const Statistics& stats : passStats) {
-            minMedian = std::min(minMedian, stats.medianMs);
-            maxMedian = std::max(maxMedian, stats.medianMs);
-            maxLoss = std::max(maxLoss, stats.lossPercent);
-        }
-        consistencyLines << QStringLiteral("%1: median spread %2 ms across %3 passes, max loss %4%")
-                                .arg(entry.effectiveName())
-                                .arg(maxMedian - minMedian, 0, 'f', 1)
-                                .arg(passStats.size())
-                                .arg(maxLoss, 0, 'f', 1);
-        if (consistencyLines.size() >= 5) {
-            break;
-        }
-    }
-    if (!consistencyLines.isEmpty()) {
-        lines << QStringLiteral("Repeat-run consistency:\n%1").arg(consistencyLines.join(QStringLiteral("\n")));
-    }
-
-    if (!sidelined.isEmpty()) {
-        int ipv6 = 0;
-        int doh = 0;
-        int dot = 0;
-        int udp = 0;
-        for (const ResolverEntry& entry : sidelined) {
-            switch (entry.protocol) {
-            case ResolverProtocol::IPv6:
-                ++ipv6;
-                break;
-            case ResolverProtocol::DoH:
-                ++doh;
-                break;
-            case ResolverProtocol::DoT:
-                ++dot;
-                break;
-            case ResolverProtocol::IPv4:
-                ++udp;
-                break;
-            }
-        }
-        lines << QStringLiteral("Sidelined: %1 total (%2 IPv4, %3 IPv6, %4 DoH, %5 DoT).")
-                     .arg(sidelined.size())
-                     .arg(udp)
-                     .arg(ipv6)
-                     .arg(doh)
-                     .arg(dot);
-    }
-
-    if (dohTotal > 0 && dohFinished == 0) {
-        lines << QStringLiteral("All enabled DoH resolvers failed warm-up. Check whether HTTPS/443 to DoH providers is blocked by the network, firewall, or DNS policy.");
-    }
-
-    const QString summary = lines.isEmpty() ? QStringLiteral("No completed resolver results.") : lines.join(QStringLiteral("\n"));
-    m_resultsTab->setResults(summary, entries);
 }
 
 void MainWindow::applyBenchmarkProfile(int profileId)
@@ -2850,13 +2467,20 @@ void MainWindow::loadSettings()
         }
         settings.setValue(QStringLiteral("benchmark/wiredLanDefaultApplied"), true);
     }
+    if (!settings.value(QStringLiteral("benchmark/defaultsV3Applied"), false).toBool()) {
+        // 250 was the old default and made a first run take over a quarter of an hour.
+        if (settings.value(QStringLiteral("benchmark/sampleCount"), 250).toInt() == 250) {
+            settings.setValue(QStringLiteral("benchmark/sampleCount"), defaultSampleCount);
+        }
+        settings.setValue(QStringLiteral("benchmark/defaultsV3Applied"), true);
+    }
     const int savedDelayMs = settings.value(QStringLiteral("benchmark/interQueryDelayMs"), wiredSettings.delayMs).toInt();
     const int profileId = settings.contains(QStringLiteral("benchmark/profile"))
         ? settings.value(QStringLiteral("benchmark/profile")).toInt()
         : static_cast<int>(profileForSettings(savedDelayMs));
 
     restoreGeometry(settings.value(QStringLiteral("window/geometry")).toByteArray());
-    m_sampleSpin->setValue(settings.value(QStringLiteral("benchmark/sampleCount"), 250).toInt());
+    m_sampleSpin->setValue(settings.value(QStringLiteral("benchmark/sampleCount"), defaultSampleCount).toInt());
     m_passSpin->setValue(settings.value(QStringLiteral("benchmark/passes"), 1).toInt());
     const int profileIndex = m_benchmarkProfileCombo->findData(profileId);
     m_benchmarkProfileCombo->setCurrentIndex(profileIndex >= 0 ? profileIndex : m_benchmarkProfileCombo->findData(static_cast<int>(BenchmarkProfile::WiredLan)));
@@ -2884,6 +2508,20 @@ void MainWindow::loadSettings()
     const QStringList hiddenBuiltIns = settings.value(QStringLiteral("resolvers/hiddenBuiltIns")).toStringList();
     m_hiddenBuiltInResolverIds = QSet<QString>(hiddenBuiltIns.cbegin(), hiddenBuiltIns.cend());
 
+    const auto readIds = [&settings](const char* key) {
+        const QStringList ids = settings.value(QLatin1String(key)).toStringList();
+        return QSet<QString>(ids.cbegin(), ids.cend());
+    };
+    m_unselectedIds = readIds("resolvers/unselectedIds");
+    m_pinnedIds = readIds("resolvers/pinnedIds");
+    m_unpinnedIds = readIds("resolvers/unpinnedIds");
+    if (settings.contains(QStringLiteral("table/hiddenColumns"))) {
+        const QStringList hidden = settings.value(QStringLiteral("table/hiddenColumns")).toStringList();
+        for (int column = ResolverModel::AddressColumn; column < ResolverModel::ColumnCount; ++column) {
+            m_table->setColumnHidden(column, hidden.contains(QString::number(column)));
+        }
+    }
+
     const int count = settings.beginReadArray(QStringLiteral("resolvers"));
     for (int i = 0; i < count; ++i) {
         settings.setArrayIndex(i);
@@ -2894,12 +2532,12 @@ void MainWindow::loadSettings()
         entry.protocol = protocolFromString(settings.value(QStringLiteral("protocol")).toString(), &ok);
         entry.port = settings.value(QStringLiteral("port"), defaultPortForProtocol(entry.protocol)).toInt();
         entry.pinned = settings.value(QStringLiteral("pinned"), false).toBool();
-        entry.enabled = settings.value(QStringLiteral("enabled"), true).toBool();
-        if (isBuiltInResolverName(entry.displayName)) {
-            continue;
-        }
         if (ok && !entry.address.isEmpty()) {
             entry.id = ResolverModel::makeId(entry);
+            // Match on the endpoint: a custom resolver may share a built-in's name.
+            if (isBuiltInResolverId(entry.id) || m_model.find(entry.id)) {
+                continue;
+            }
             m_model.addResolver(entry);
         }
     }
@@ -2924,7 +2562,31 @@ void MainWindow::saveSettings()
     settings.setValue(QStringLiteral("results/filter"), m_resultFilterCombo->currentData().toInt());
     settings.setValue(QStringLiteral("resolvers/hiddenBuiltIns"), QStringList(m_hiddenBuiltInResolverIds.cbegin(), m_hiddenBuiltInResolverIds.cend()));
 
-    const QList<ResolverEntry> entries = m_model.entries();
+    const QList<ResolverEntry> entries = ownEntries();
+    // Update rather than replace: resolvers absent right now, such as another
+    // network's system DNS, keep their stored choice.
+    const auto setMember = [](QSet<QString>* ids, const QString& id, bool member) {
+        if (member) {
+            ids->insert(id);
+        } else {
+            ids->remove(id);
+        }
+    };
+    for (const ResolverEntry& entry : entries) {
+        setMember(&m_unselectedIds, entry.id, !entry.enabled);
+        setMember(&m_pinnedIds, entry.id, entry.pinned && !entry.systemResolver);
+        setMember(&m_unpinnedIds, entry.id, !entry.pinned && entry.systemResolver);
+    }
+    settings.setValue(QStringLiteral("resolvers/unselectedIds"), QStringList(m_unselectedIds.cbegin(), m_unselectedIds.cend()));
+    settings.setValue(QStringLiteral("resolvers/pinnedIds"), QStringList(m_pinnedIds.cbegin(), m_pinnedIds.cend()));
+    settings.setValue(QStringLiteral("resolvers/unpinnedIds"), QStringList(m_unpinnedIds.cbegin(), m_unpinnedIds.cend()));
+    QStringList hiddenColumns;
+    for (int column = 0; column < ResolverModel::ColumnCount; ++column) {
+        if (m_table->isColumnHidden(column)) {
+            hiddenColumns << QString::number(column);
+        }
+    }
+    settings.setValue(QStringLiteral("table/hiddenColumns"), hiddenColumns);
     settings.beginWriteArray(QStringLiteral("resolvers"));
     int index = 0;
     for (const ResolverEntry& entry : entries) {
@@ -2937,7 +2599,6 @@ void MainWindow::saveSettings()
         settings.setValue(QStringLiteral("protocol"), protocolToString(entry.protocol));
         settings.setValue(QStringLiteral("port"), entry.port);
         settings.setValue(QStringLiteral("pinned"), entry.pinned);
-        settings.setValue(QStringLiteral("enabled"), entry.enabled);
     }
     settings.endArray();
 }
@@ -2972,21 +2633,36 @@ void MainWindow::saveBenchmarkSession()
     if (m_benchmarkSession.isEmpty()) return;
     QJsonArray results;
     for (const ResolverEntry& entry : m_model.entries()) {
-        if (m_currentRunIds.contains(entry.id)) results.append(SessionStore::resolverToJson(entry));
+        if (m_run.ids.contains(entry.id)) results.append(SessionStore::resolverToJson(entry));
     }
     m_benchmarkSession["results"] = results;
-    m_benchmarkSession["complete"] = !m_runStopped;
+    m_benchmarkSession["complete"] = !m_run.stopped;
     m_benchmarkSession["finishedAt"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
     QString error;
-    if (!SessionStore::save(m_benchmarkSession, &error)) appendLogLine(QStringLiteral("Could not save session: %1").arg(error));
-    else m_history->refresh();
+    bool saved = SessionStore::save(m_benchmarkSession, &error);
+    if (!saved && SessionStore::save(SessionStore::withoutSamples(m_benchmarkSession))) {
+        appendLogLine(QStringLiteral("Saved the session without individual query samples: %1").arg(error));
+        saved = true;
+    }
+    if (saved) {
+        m_history->refresh();
+    } else {
+        appendLogLine(QStringLiteral("Could not save session: %1").arg(error));
+        statusBar()->showMessage(QStringLiteral("This run could not be saved in History: %1").arg(error), 15000);
+    }
     m_benchmarkSession = {};
 }
 
 void MainWindow::openSession(const QJsonObject& session, bool repeat)
 {
-    if (m_controller.isRunning() || m_inspector->isRunning()) {
+    if (m_controller.isRunning() || m_inspector->isRunning() || m_checks->isRunning()) {
         statusBar()->showMessage(QStringLiteral("Stop the active test before opening another session."), 5000);
+        return;
+    }
+    if (session["kind"] == "checks") {
+        m_checks->openSession(session);
+        m_workspaces->setCurrentWidget(m_checks);
+        if (repeat) m_checks->start();
         return;
     }
     if (session["kind"] == "inspect") {
@@ -2996,27 +2672,22 @@ void MainWindow::openSession(const QJsonObject& session, bool repeat)
         return;
     }
     const auto config = session["config"].toObject();
-    m_sampleSpin->setValue(config["samples"].toInt(250));
-    m_passSpin->setValue(config["passes"].toInt(1));
-    m_delaySpin->setValue(config["delayMs"].toInt(50));
-    m_uncachedToggle->setChecked(config["randomNames"].toBool());
-    m_testSites.clear();
-    for (const auto& v : config["domains"].toArray()) m_testSites << v.toString();
-    m_model.resetRuntimeState();
-    m_currentRunIds.clear();
     QList<ResolverEntry> entries;
     for (const auto& v : session["results"].toArray()) {
-        auto entry = SessionStore::resolverFromJson(v.toObject());
-        entries << entry;
-        if (!m_model.find(entry.id)) m_model.addResolver(entry);
-        m_model.setResolverEnabled(entry.id, entry.enabled);
-        m_model.updateStats(entry.id, entry.stats, entry.status, entry.dnssecAuthenticatedDataSeen, entry.samples, entry.passSamples,
-            entry.uncachedStats, entry.uncachedSamples, entry.uncachedPassSamples);
-        m_currentRunIds.insert(entry.id);
+        entries << SessionStore::resolverFromJson(v.toObject());
     }
-    if (auto* proxy = dynamic_cast<PinnedSortProxyModel*>(m_proxy)) proxy->setCombinedRanking(m_uncachedToggle->isChecked());
-    updateConclusions();
+    const QString name = QStringLiteral("\u201c%1\u201d (%2)").arg(session["label"].toString(), SessionStore::displayTime(session));
+    enterSessionView(entries, repeat
+            ? QStringLiteral("Repeating %1 with its saved settings.").arg(name)
+            : QStringLiteral("Viewing saved session %1.").arg(name));
     m_workspaces->setCurrentIndex(0);
-    statusBar()->showMessage(QStringLiteral("Opened session: %1 (%2)").arg(session["label"].toString(), session["startedAt"].toString()), 10000);
-    if (repeat) startBenchmarkForResolvers(entries);
+    if (repeat) {
+        beginBenchmarkRun(entries, config, true);
+        return;
+    }
+    m_run = {{}, !session["complete"].toBool(), config["samples"].toInt(), config["passes"].toInt(1)};
+    for (const ResolverEntry& entry : std::as_const(entries)) {
+        m_run.ids.insert(entry.id);
+    }
+    updateConclusions();
 }

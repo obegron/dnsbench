@@ -15,6 +15,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QTableWidget>
 #include <QUuid>
@@ -43,19 +44,20 @@ HistoryWidget::HistoryWidget(QWidget* parent)
         connect(b, &QPushButton::clicked, this, action);
         return b;
     };
-    button(tr("Open"), [this] {
+    m_singleActions << button(tr("Open"), [this] {
         auto s = selectedSession();
         if (!s.isEmpty())
             emit openRequested(s, false);
     });
-    button(tr("Repeat test"), [this] {
+    m_singleActions << button(tr("Repeat test"), [this] {
         auto s = selectedSession();
         if (!s.isEmpty())
             emit openRequested(s, true);
     });
-    button(tr("Compare two"), [this] { compareSelected(); });
-    button(tr("Label / notes…"), [this] { editSession(); });
-    button(tr("Delete…"), [this] {
+    m_compare = button(tr("Compare two"), [this] { compareSelected(); });
+    m_compare->setToolTip(tr("Select two sessions with Ctrl or Shift, then compare older with newer."));
+    m_singleActions << button(tr("Label / notes…"), [this] { editSession(); });
+    m_delete = button(tr("Delete…"), [this] {
         const auto rows = m_table->selectionModel()->selectedRows();
         if (rows.isEmpty()) {
             m_status->setText(tr("Select sessions to delete."));
@@ -75,8 +77,8 @@ HistoryWidget::HistoryWidget(QWidget* parent)
     });
     controls->addStretch();
     button(tr("Import…"), [this] { importSession(); });
-    button(tr("Export JSON…"), [this] { exportSession(false); });
-    button(tr("Export report…"), [this] { exportSession(true); });
+    m_singleActions << button(tr("Export JSON…"), [this] { exportSession(false); });
+    m_singleActions << button(tr("Export report…"), [this] { exportSession(true); });
     layout->addLayout(controls);
     auto* split = new QSplitter(Qt::Vertical, this);
     m_table = new QTableWidget(0, 5, split);
@@ -100,6 +102,7 @@ HistoryWidget::HistoryWidget(QWidget* parent)
     m_status->setTextFormat(Qt::PlainText);
     layout->addWidget(m_status);
     connect(m_table, &QTableWidget::itemSelectionChanged, this, [this] {
+        updateActions();
         if (m_table->selectionModel()->selectedRows().size() == 1)
             m_details->setPlainText(SessionStore::describe(selectedSession()));
     });
@@ -110,33 +113,66 @@ HistoryWidget::HistoryWidget(QWidget* parent)
     });
     refresh();
 }
+QStringList HistoryWidget::selectedPaths() const
+{
+    QStringList paths;
+    for (const auto& row : m_table->selectionModel()->selectedRows())
+        paths << m_table->item(row.row(), 0)->data(Qt::UserRole).toString();
+    return paths;
+}
+void HistoryWidget::updateActions()
+{
+    const auto count = m_table->selectionModel()->selectedRows().size();
+    for (auto* button : m_singleActions)
+        button->setEnabled(count == 1);
+    m_compare->setEnabled(count == 2);
+    m_delete->setEnabled(count > 0);
+}
 void HistoryWidget::refresh()
 {
-    m_table->setRowCount(0);
-    m_details->clear();
+    const auto selected = selectedPaths();
+    QHash<QString, CachedRow> cache;
     int skipped = 0;
-    const auto files = QDir(SessionStore::directory()).entryInfoList({ "*.json" }, QDir::Files, QDir::Time);
-    for (const auto& file : files) {
-        const auto s = SessionStore::load(file.absoluteFilePath());
-        if (s.isEmpty()) {
-            ++skipped;
-            continue;
-        }
-        const int row = m_table->rowCount();
-        m_table->insertRow(row);
-        const auto date = QDateTime::fromString(s["startedAt"].toString(), Qt::ISODateWithMs).toLocalTime();
-        const QStringList values { date.toString("yyyy-MM-dd HH:mm:ss"), s["label"].toString(),
-            s["kind"] == "inspect" ? tr("Inspection") : tr("Benchmark"), s["complete"].toBool() ? tr("Complete") : tr("Partial"),
-            QString::number(s["results"].toArray().size()) };
-        for (int col = 0; col < values.size(); ++col) {
-            auto* item = new QTableWidgetItem(values[col]);
-            item->setData(Qt::UserRole, file.absoluteFilePath());
-            m_table->setItem(row, col, item);
+    {
+        const QSignalBlocker blocker(m_table);
+        m_table->setRowCount(0);
+        const auto files = QDir(SessionStore::directory()).entryInfoList({ "*.json" }, QDir::Files, QDir::Time);
+        for (const auto& file : files) {
+            const auto path = file.absoluteFilePath();
+            auto entry = m_cache.value(path);
+            if (entry.modified != file.lastModified() || entry.size != file.size()) {
+                const auto s = SessionStore::load(path);
+                entry = { file.lastModified(), file.size(), { } };
+                if (!s.isEmpty())
+                    entry.cells = { SessionStore::displayTime(s), s["label"].toString(),
+                        s["kind"] == "checks" ? tr("Checks") : (s["kind"] == "inspect" ? tr("Inspection") : tr("Benchmark")),
+                        s["complete"].toBool() ? tr("Complete") : tr("Partial"), QString::number(s["results"].toArray().size()) };
+            }
+            cache.insert(path, entry);
+            if (entry.cells.isEmpty()) {
+                ++skipped;
+                continue;
+            }
+            const int row = m_table->rowCount();
+            m_table->insertRow(row);
+            for (int col = 0; col < entry.cells.size(); ++col) {
+                auto* item = new QTableWidgetItem(entry.cells[col]);
+                item->setData(Qt::UserRole, path);
+                m_table->setItem(row, col, item);
+            }
+            if (selected.contains(path))
+                m_table->selectionModel()->select(m_table->model()->index(row, 0), QItemSelectionModel::Select | QItemSelectionModel::Rows);
         }
     }
-    m_status->setText(tr("%1 sessions · Stored locally in %2%3")
-            .arg(m_table->rowCount())
-            .arg(SessionStore::directory(), skipped ? tr(" · %1 unreadable files skipped").arg(skipped) : QString()));
+    m_cache = cache;
+    if (selectedPaths() != selected || selected.isEmpty())
+        m_details->clear();
+    updateActions();
+    m_status->setText(m_table->rowCount() == 0 && !skipped
+            ? tr("No saved sessions yet. Every benchmark, inspection and check you run appears here.")
+            : tr("%1 sessions · Stored locally in %2%3")
+                  .arg(m_table->rowCount())
+                  .arg(SessionStore::directory(), skipped ? tr(" · %1 unreadable files skipped").arg(skipped) : QString()));
 }
 QJsonObject HistoryWidget::selectedSession() const
 {
@@ -179,14 +215,7 @@ void HistoryWidget::exportSession(bool html)
             m_status->setText(tr("Session exported."));
         return;
     }
-    const auto body = SessionStore::describe(session).toHtmlEscaped();
-    const auto content = QStringLiteral(
-        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>DNS "
-        "Benchmark report</title><style>body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 "
-        "24px;color:#172536}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.6 "
-        "monospace;background:#f2f5f8;padding:24px;border-radius:8px}</style><h1>DNS Benchmark report</h1><pre>%1</pre></html>")
-                             .arg(body)
-                             .toUtf8();
+    const auto content = SessionStore::toHtml(session).toUtf8();
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(content) != content.size() || !file.commit())
         m_status->setText(file.errorString());

@@ -14,11 +14,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl-dev \
     ninja-build \
     nlohmann-json3-dev \
+    patchelf \
     pkg-config \
     qt6-base-dev \
     qt6-base-dev-tools \
     qt6-tools-dev \
     qt6-tools-dev-tools \
+    qt6-wayland \
+    qt6-xdgdesktopportal-platformtheme \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
@@ -30,17 +33,22 @@ RUN cmake --build /build
 
 ENV QT_QPA_PLATFORM=offscreen
 
-RUN ctest --test-dir /build --output-on-failure
+RUN ctest --test-dir /build --output-on-failure -j"$(nproc)"
 
-RUN chmod +x /src/packaging/linux/collect_deps.sh /src/packaging/linux/dnsbench.sh && \
-    /src/packaging/linux/collect_deps.sh \
+# A tar archive, because loose files and CI artifacts lose the executable bit.
+ARG TARGETARCH
+RUN bash /src/packaging/linux/collect_deps.sh \
         /build/dnsbench \
         "/usr/lib/$(gcc -dumpmachine)/qt6/plugins" \
-        /build/linux-bundle
+        /build/bundle/dnsbench && \
+    /build/bundle/dnsbench/dnsbench --version && \
+    mkdir /build/artifacts && \
+    tar -C /build/bundle --owner=0 --group=0 --sort=name -czf \
+        "/build/artifacts/dnsbench-linux-${TARGETARCH:-$(dpkg --print-architecture)}.tar.gz" dnsbench
 
 FROM scratch AS linux-artifacts
 
-COPY --from=linux-build /build/linux-bundle /dnsbench
+COPY --from=linux-build /build/artifacts/ /
 
 FROM fedora:42 AS windows-build
 
@@ -70,19 +78,19 @@ RUN cmake -S . -B /build/windows -G Ninja \
     -DMINGW_ROOT=/usr/x86_64-w64-mingw32/sys-root/mingw \
     -DDNSBENCH_WINDOWS_PREFIX=/usr/x86_64-w64-mingw32/sys-root/mingw \
     -DQT_HOST_PATH=/usr \
-    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_EXE_LINKER_FLAGS=-s
 RUN cmake --build /build/windows
 
 # Collect dependencies and build installer
-RUN mkdir -p /build/windows/dist && \
-    chmod +x /src/packaging/windows/collect_deps.sh && \
-    /src/packaging/windows/collect_deps.sh \
-        /build/windows/dnsbench.exe \
+RUN cd /build/windows && \
+    bash /src/packaging/windows/collect_deps.sh \
         /usr/x86_64-w64-mingw32/sys-root/mingw/bin \
         /usr/x86_64-w64-mingw32/sys-root/mingw/lib/qt6/plugins \
-        /build/windows/dist && \
-    cp /src/packaging/windows/dnsbench.nsi /build/windows/ && \
-    cd /build/windows && makensis dnsbench.nsi
+        dist dnsbench.exe dnsbench-cli.exe && \
+    bash /src/packaging/windows/make_uninstall_list.sh dist > uninstall-files.nsh && \
+    cp /src/packaging/windows/dnsbench.nsi /src/resources/icons/dnsbench.ico . && \
+    makensis "-DVERSION=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' CMakeCache.txt)" dnsbench.nsi
 
 FROM scratch AS windows-artifacts
 

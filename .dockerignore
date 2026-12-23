@@ -11,3 +11,7 @@ dnsbench-results.*
 *.jpg
 *.jpeg
 *.webp
+dist
+pkg
+docs
+*.pkg.tar.*

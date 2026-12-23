@@ -13,8 +13,28 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  check-version:
+    name: Check version
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@v4
+
+      - name: Compare tag with CMakeLists.txt
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          version="$(sed -nE 's/^ *VERSION ([0-9.]+)$/\1/p' CMakeLists.txt | head -n1)"
+          if [ "$TAG_NAME" != "v$version" ]; then
+            echo "::error::Tag $TAG_NAME does not match project version $version"
+            exit 1
+          fi
+
   macos-slice:
     name: macOS ${{ matrix.arch }}
+    needs: check-version
     runs-on: ${{ matrix.runner }}
 
     strategy:
@@ -81,47 +101,54 @@ jobs:
 
   linux:
     name: Linux ${{ matrix.arch }}
-    runs-on: ubuntu-24.04
+    needs: check-version
+    runs-on: ${{ matrix.runner }}
 
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            platform: linux/amd64
+            runner: ubuntu-24.04
           - arch: arm64
-            platform: linux/arm64
+            runner: ubuntu-24.04-arm
 
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
       - name: Build
         run: |
-          rm -rf "dist/linux-${{ matrix.arch }}"
           docker buildx build \
-            --platform "${{ matrix.platform }}" \
             --target linux-artifacts \
-            --output "type=local,dest=dist/linux-${{ matrix.arch }}" \
+            --output type=local,dest=dist/linux \
             .
 
-      - name: Package
-        run: chmod +x "dist/linux-${{ matrix.arch }}/dnsbench/dnsbench"
+      # A different distribution, to catch libraries missing from the bundle.
+      - name: Smoke test on Fedora
+        run: |
+          docker run --rm -v "$PWD/dist/linux:/dist:ro" fedora:42 bash -euxc '
+            dnf install -y -q tar gzip libglvnd-egl libglvnd-glx libglvnd-opengl fontconfig freetype harfbuzz libX11 libX11-xcb libSM libICE
+            tar -xzf /dist/dnsbench-linux-*.tar.gz -C /opt
+            /opt/dnsbench/dnsbench --version
+            if find /opt/dnsbench -name "*.so*" -exec ldd {} + 2>/dev/null | grep "not found"; then exit 1; fi
+            code=0
+            QT_QPA_PLATFORM=offscreen timeout 10 /opt/dnsbench/dnsbench || code=$?
+            test "$code" -eq 124
+          '
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: dnsbench-linux-${{ matrix.arch }}
-          path: dist/linux-${{ matrix.arch }}/dnsbench/
+          path: dist/linux/*.tar.gz
 
   windows:
     name: Windows amd64
+    needs: check-version
     runs-on: ubuntu-24.04
 
     steps:
@@ -166,12 +193,9 @@ jobs:
           sudo apt-get update && sudo apt-get install -y zip
           mkdir -p dist/release
 
-          # Linux
-          for arch in amd64 arm64; do
-            if [ -d "dist/artifacts/dnsbench-linux-$arch" ]; then
-              (cd "dist/artifacts/dnsbench-linux-$arch" && zip -r "$GITHUB_WORKSPACE/dist/release/dnsbench-linux-$arch.zip" .)
-            fi
-          done
+          # Linux and macOS are archived where they are built to keep permissions.
+          find dist/artifacts \( -name 'dnsbench-linux-*.tar.gz' -o -name 'dnsbench-macos-*.zip' \) \
+            -exec cp {} dist/release/ \;
 
           # Windows
           if [ -d "dist/artifacts/dnsbench-windows-amd64" ]; then
@@ -188,8 +212,7 @@ jobs:
             fi
           fi
 
-          # macOS (already zipped in the job to preserve metadata/permissions)
-          find dist/artifacts -name 'dnsbench-macos-*.zip' -exec cp {} dist/release/ \;
+          (cd dist/release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
 
       - name: Publish DNSBench ${{ github.ref_name }}
         env:

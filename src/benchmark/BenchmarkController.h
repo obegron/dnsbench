@@ -22,6 +22,8 @@ public:
 
     void start(const QList<ResolverEntry>& resolvers, int sampleCount, int interQueryDelayMs, QStringList domains, bool primeCache = true, bool includeUncached = false);
     void stop();
+    // Queries one pass will send, including connection warm-up and cache priming.
+    static int plannedQueryCount(const QList<ResolverEntry>& resolvers, int sampleCount, int domainCount, bool primeCache, bool includeUncached);
     bool isRunning() const;
     void setVerboseLogging(bool verboseLogging);
 

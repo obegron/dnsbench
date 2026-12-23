@@ -10,27 +10,28 @@ class ResolverModel : public QAbstractTableModel {
 
 public:
     enum Column {
-        PinColumn = 0,
+        TestColumn = 0,
         DisplayNameColumn,
         AddressColumn,
         ProtocolColumn,
         MedianColumn,
         P90Column,
+        LossColumn,
+        StatusColumn,
+        TimelineColumn,
+        DnssecColumn,
         MeanColumn,
         StddevColumn,
         MinColumn,
         MaxColumn,
-        LossColumn,
-        TimelineColumn,
-        DnssecColumn,
-        StatusColumn,
         ColumnCount
     };
 
     enum Role {
         HasSamplesRole = Qt::UserRole + 1,
         UncachedValueRole,
-        HasUncachedSamplesRole
+        HasUncachedSamplesRole,
+        PinnedRole
     };
 
     explicit ResolverModel(QObject* parent = nullptr);
@@ -49,12 +50,12 @@ public:
     void updateStats(const QString& id, const Statistics& stats, ResolverStatus status = ResolverStatus::Finished, bool dnssecAuthenticatedDataSeen = false, const QVector<ResolverSamplePoint>& samples = {}, const QVector<QVector<ResolverSamplePoint>>& passSamples = {}, const Statistics& uncachedStats = {}, const QVector<ResolverSamplePoint>& uncachedSamples = {}, const QVector<QVector<ResolverSamplePoint>>& uncachedPassSamples = {});
     void updateStatus(const QString& id, ResolverStatus status);
     void setResolverEnabled(const QString& id, bool enabled);
-    void setProtocolEnabled(ResolverProtocol protocol, bool enabled);
+    void setAllEnabled(bool enabled);
+    void setPinned(const QString& id, bool pinned);
     void resetRuntimeState();
     void resetRuntimeState(const QString& id);
 
     QList<ResolverEntry> entries() const;
-    QList<ResolverEntry> enabledEntries() const;
     ResolverEntry* findMutable(const QString& id);
     const ResolverEntry* find(const QString& id) const;
 
@@ -66,6 +67,7 @@ signals:
 private:
     QList<ResolverEntry> m_entries;
 
+    bool hasUncachedResults() const;
     int rowForId(const QString& id) const;
     QVariant statData(const ResolverEntry& entry, Column column, int role) const;
 };

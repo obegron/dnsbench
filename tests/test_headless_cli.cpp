@@ -56,7 +56,7 @@ private slots:
         const ProcessResult process = run({
             QStringLiteral("--headless"),
             QStringLiteral("--resolver"),
-            QStringLiteral("not-an-ip,IPv4"),
+            QStringLiteral("127.0.0.1,DoT,1"), // Refused at once.
             QStringLiteral("--samples"),
             QStringLiteral("1"),
             QStringLiteral("--delay"),
@@ -68,6 +68,30 @@ private slots:
         QCOMPARE(process.exitCode, 1);
         const QByteArray output = process.standardOutput;
         QVERIFY(output.contains("| - | - | 100.0% | - | - | - |"));
+    }
+
+    void rejectsInvalidResolver()
+    {
+        const ProcessResult process = run({QStringLiteral("--headless"), QStringLiteral("--resolver"), QStringLiteral("not-an-ip,IPv4")});
+        QCOMPARE(process.exitStatus, QProcess::NormalExit);
+        QCOMPARE(process.exitCode, 2);
+        QVERIFY(process.standardError.contains("not-an-ip"));
+    }
+
+    void rejectsUnknownOption()
+    {
+        const ProcessResult process = run({QStringLiteral("--headless"), QStringLiteral("--no-such-option")});
+        QCOMPARE(process.exitStatus, QProcess::NormalExit);
+        QCOMPARE(process.exitCode, 2);
+        QVERIFY(process.standardError.contains("no-such-option"));
+    }
+
+    void commandLineOptionsDoNotOpenAWindow()
+    {
+        const ProcessResult process = run({QStringLiteral("--version")});
+        QCOMPARE(process.exitStatus, QProcess::NormalExit);
+        QCOMPARE(process.exitCode, 0);
+        QVERIFY(!process.standardOutput.isEmpty());
     }
 };
 

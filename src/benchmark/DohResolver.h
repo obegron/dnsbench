@@ -30,6 +30,7 @@ private:
     struct CurlResult {
         QByteArray payload;
         QByteArray error;
+        QString hint;
         CURLcode code = CURLE_FAILED_INIT;
         long statusCode = 0;
         long httpVersion = CURL_HTTP_VERSION_NONE;

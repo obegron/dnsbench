@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.obegron.dnsbench</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>DNS Benchmark</name>
+  <summary>Find the fastest DNS resolver and inspect DNS answers</summary>
+  <developer id="io.github.obegron">
+    <name>obegron</name>
+  </developer>
+  <description>
+    <p>
+      DNS Benchmark measures how quickly DNS resolvers answer from your network
+      and tells you whether switching would make a noticeable difference.
+    </p>
+    <ul>
+      <li>Compares your current DNS with public resolvers over UDP, DNS over HTTPS and DNS over TLS</li>
+      <li>Shows the answers each resolver gives for a domain side by side</li>
+      <li>Checks DNSSEC validation, NXDOMAIN rewriting and filtering</li>
+      <li>Keeps a local history of runs that can be compared and exported</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dnsbench.desktop</launchable>
+  <url type="homepage">https://github.com/obegron/dnsbench</url>
+  <url type="bugtracker">https://github.com/obegron/dnsbench/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Benchmark results</caption>
+      <image>https://raw.githubusercontent.com/obegron/dnsbench/main/docs/dnsbench-results.png</image>
+    </screenshot>
+  </screenshots>
+  <provides>
+    <binary>dnsbench</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

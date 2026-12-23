@@ -4,23 +4,38 @@ Qt6 desktop workbench for benchmarking DNS resolvers, inspecting DNS answers, an
 
 ![DNS Benchmark desktop interface showing measured resolver latency, sparklines, and the benchmark result summary](docs/dnsbench-results.png)
 
+## Quick Start
+
+1. Tick the resolvers to test. The resolver your system uses now is detected and kept at the top.
+2. Press **Start**. The toolbar shows how long the run will take; you can stop early and still get an answer.
+3. Read the answer below the table. It compares your current DNS with the fastest resolver and says whether switching would be noticeable.
+
+More samples separate close results. Untick a protocol to hide its resolvers and leave them out. Right-click the table header to show more statistics, or a row to keep it at the top.
+
+| Shortcut | Action |
+| --- | --- |
+| F5 / Esc | Start / stop the test in the current workspace |
+| Ctrl+1 … Ctrl+4 | Benchmark, Inspect, Checks, History |
+| Ctrl+N, Ctrl+E | Add a resolver, export results |
+| Enter, Ctrl+C, Delete | Details for the selected row, copy rows, remove rows |
+
 ## Features
 
-- **Benchmark, Inspect, and History** workspaces, with separate benchmark action and configuration rows.
+- **Benchmark, Inspect, Checks, and History** workspaces, with separate benchmark action and configuration rows.
+- Guided DNSSEC, NXDOMAIN rewriting, private-address filtering, and custom filtering expectation checks with per-resolver findings and DNS evidence.
 - Domain inspector for A, AAAA, CNAME, MX, TXT, NS, SOA, PTR, SRV, CAA, HTTPS/SVCB, DS, and DNSKEY queries.
 - Side-by-side resolver outcomes, answer comparison, record sections, TTLs, response flags, and Extended DNS Error diagnostics.
 - Automatic UDP-to-TCP fallback for truncated responses; inspection timing includes connection setup and fallback.
-- Local session history for inspections and benchmarks, with reopening, repeating, labels, notes, and before/after comparisons.
+- Local session history for inspections, checks, and benchmarks, with reopening, repeating, labels, notes, and before/after comparisons.
 - Portable JSON sessions and standalone HTML reports, including preserved inspection wire responses and benchmark sample outcomes.
-
-- Resolver table with protocol filters, pinned resolvers, progress, ETA, logs, and result summaries.
+- Resolver table with per-resolver selection, protocol filters, a run-time estimate, progress, logs, and a plain-language result.
 - Built-in public resolver candidates from Cloudflare, Google, Quad9, OpenDNS, AdGuard, and Control D.
 - System DNS detection on Linux, macOS, and Windows.
 - UDP and DoT backends plus DoH over persistent libcurl HTTP/2 connections for comparable cross-protocol timings.
 - Encrypted resolver connection warm-up and resolver sidelining before full benchmark runs.
 - Cached and random-name measurements in the same run. Random-name queries use unique labels under the configured site list, and completed `NXDOMAIN` replies count as valid DNS responses. Random names do not guarantee cache misses; resolvers can synthesize negative answers from cached DNSSEC records.
 - Statistics: median, p90, mean, population stddev, min, max, and failed-query percent. Failures include DNS errors, timeouts, malformed responses, and transport errors; the legacy CSV/CLI term `loss` is retained for compatibility.
-- Transparent recommendations: cached runs rank by median with p90 as the tie-break; cached+uncached runs use a 50/50 median score and a 50/50 p90 tie-break.
+- Transparent recommendations: cached runs rank by median with p90 as the tie-break; runs with random names use a 50/50 median score and a 50/50 p90 tie-break.
 - Near-equal leaders are reported as indistinguishable within measurement variation using observed pass-to-pass spread, with sampling uncertainty used for single-pass runs.
 - Per-resolver timeline sparklines with expandable charts.
 - Bulk resolver import from CSV, TSV, Markdown, JSON, and plain text.
@@ -32,19 +47,32 @@ Qt6 desktop workbench for benchmarking DNS resolvers, inspecting DNS answers, an
 
 Open **Inspect**, enter a DNS name, choose a record type, and check the resolvers to query. The resolver list is shared with the benchmark catalog; **Add…** adds a custom endpoint. Queries run sequentially, and inspection cannot run concurrently with a benchmark.
 
-Select a result to view the answer, authority, and additional sections. The first complete DNS response is the comparison reference. Comparison ignores TTLs, record order, and DNS-name case; differing answers are observations, not correctness verdicts. Right-click records or press Ctrl+C to copy selected rows. PTR queries currently take a reverse DNS name (`in-addr.arpa` or `ip6.arpa`).
+Select a result to view the answer, authority, and additional sections. The first complete DNS response is the comparison reference. Comparison ignores TTLs, record order, and DNS-name case; differing answers are observations, not correctness verdicts. Right-click records or press Ctrl+C to copy selected rows. PTR queries accept an IP address or a reverse DNS name. A pasted URL is reduced to its host name.
 
 The inspector distinguishes DNS responses such as `SERVFAIL`, `REFUSED`, and `NXDOMAIN` from timeouts, malformed messages, cancellation, and transport errors. AD means the resolver asserted authenticated data; the application does not independently validate DNSSEC signatures. Extended DNS Errors are shown as resolver-reported diagnostics.
 
 Common record values are decoded. HTTPS/SVCB records display their priority and target, with service parameters preserved as hexadecimal values; DS, DNSKEY, and other unsupported RDATA formats are preserved as generic hexadecimal DNS record data.
 
+## Check Resolver Behavior
+
+Open **Checks**, select resolvers and checks, then choose **Run checks**. Each resolver gets a finding for each selected check, such as **Validates** / **Does not validate** or **Filtered** / **Not filtered**, or **Inconclusive** when there was not enough evidence. A finding describes behavior and is not necessarily a fault: most public resolvers do not filter private addresses. Select its row to read the explanation and underlying queries, response codes, flags, records, and timings. Checks use UDP (with TCP fallback), DoH, or DoT according to the selected endpoint. Only one testing workspace runs at a time.
+
+- **DNSSEC validation** compares a signed control, an intentionally broken signature, and a checking-disabled retry. A pass requires authenticated control data, rejection of the broken signature, and data when validation is disabled. The application observes resolver behavior; it does not independently validate signatures.
+- **NXDOMAIN handling** queries both a fresh `.invalid` name and a random name expected to be absent under `dnssec.works`. Unexpected answer data is flagged for inspection.
+- **Private-address filtering** checks loopback, RFC1918, IPv6 unique-local, and link-local answers against public controls. This measures DNS filtering relevant to rebinding; it is not a browser exploit test or a comprehensive protection rating. Returning private addresses can be intentional on your network.
+- **Filtering expectation** is optional. Enter a known test domain and choose whether it should be blocked or allowed. The preset `malware.testcategory.com` is a harmless Cloudflare category test; providers use different lists, so choose a name appropriate to your policy. Both A and AAAA are checked. Provider-specific block-page addresses need manual interpretation.
+
+Tests only issue DNS queries; they never connect to returned addresses. Timeouts, unavailable controls, and ambiguous responses are inconclusive. Findings describe the observed network path and may include upstream filtering or interception. Results and wire evidence are saved in **History**, where they can be reopened, repeated, compared, or exported. Repeats generate fresh negative-test names.
+
+Public fixtures are documented by [dnssec.works](https://dnssec.works/), [sslip.io](https://sslip.io/), and [Cloudflare](https://developers.cloudflare.com/1.1.1.1/setup/). Their availability can affect results. The saved suite version and query plan keep evidence tied to its original methodology.
+
 ## Save and Compare Sessions
 
-Completed GUI benchmarks and inspections are saved automatically in **History**. Stopped tests are marked partial; closing the application also preserves available partial results. Benchmark snapshots retain the settings used at the beginning of the run, resolver endpoints, aggregate statistics, pass samples, queried names, timestamps, and classified outcomes. Inspection snapshots also retain the DNS response packets. Repeating creates a new session with the saved settings; benchmark query order and random names are generated afresh.
+Completed GUI benchmarks, checks, and inspections are saved automatically in **History**. Stopped tests are marked partial; closing the application also preserves available partial results. Benchmark snapshots retain the settings used at the beginning of the run, resolver endpoints, aggregate statistics, pass samples, queried names, timestamps, and classified outcomes. Inspection snapshots also retain the DNS response packets. Repeating creates a new session with the saved settings; benchmark query order and random names are generated afresh.
 
-- **Open** restores a saved inspection or benchmark view without issuing queries.
+- **Open** shows a saved inspection, checks, or benchmark without issuing queries. A saved benchmark never changes your own resolver list or settings; **Back to my setup** returns to them.
 - **Repeat test** runs the saved workload and resolver selection again.
-- **Compare two** compares the chronologically older session against the newer one. Benchmark comparisons show latency and failure-rate changes; inspection comparisons show answer and response-code changes. Different settings and partial runs are called out. These comparisons do not perform statistical significance tests.
+- **Compare two** compares the chronologically older session against the newer one. Benchmark comparisons show latency and failure-rate changes; inspection comparisons show answer and response-code changes; checks compare the observed verdicts. Different settings and partial runs are called out. These comparisons do not perform statistical significance tests.
 - **Label / notes…** records context such as “VPN enabled” or “after router update”. Network/VPN state is not automatically detected or changed on replay.
 - **Export JSON…** and **Import…** transfer complete sessions. Imports create a separate local copy and do not run queries.
 - **Export report…** creates a standalone HTML report. **Delete…** removes selected local sessions after confirmation.
@@ -67,6 +95,8 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
+Packagers can pass `-DBUILD_TESTING=OFF` to skip the tests and the Qt Test dependency.
+
 Run the app:
 
 ```sh
@@ -86,7 +116,9 @@ Use `--headless` for terminal output and automation. Resolver specifications use
 
 Add `--uncached` to measure unique random names after the cached pass, `--csv` for machine-readable output, or `--system-dns` to include detected system resolvers. Headless tables and CSV include the ranking score and its basis. `--verbose` prints sub-millisecond per-query timings and the negotiated HTTP version for DoH queries. Queries are intentionally scheduled one at a time across resolvers to avoid benchmark traffic affecting competing measurements.
 
-Exit statuses are `0` when at least one resolver produced a measured result, `1` when the benchmark completed without any measured result, and `2` for invalid command-line input.
+`--headless` may be omitted when another benchmark option is given. On Windows, use `dnsbench-cli.exe`, because `dnsbench.exe` is a window-only program that cannot print to a console.
+
+Exit statuses are `0` when at least one resolver produced a measured result, `1` when the benchmark completed without any measured result, and `2` for invalid command-line input, including an invalid `--resolver`.
 
 ## Test Sites
 
@@ -100,7 +132,7 @@ Browser history is copied to a temporary SQLite file before reading, so normal l
 
 ## Import Resolvers
 
-Use `Import` in the toolbar to add many resolvers at once. Imported resolvers are treated like normal user-added resolvers and are saved in settings.
+Use `Resolvers` > `Import from File...` to add many resolvers at once. Imported resolvers are treated like normal user-added resolvers and are saved in settings.
 
 Supported file types:
 
@@ -119,7 +151,7 @@ Quad9 DoT,9.9.9.9,DoT,853,false,true
 Google DoH,https://dns.google/dns-query,DoH,443,false,true
 ```
 
-The importer also accepts exports from this app, including Markdown tables copied from `Copy Results`.
+The importer also accepts exports from this app, including Markdown tables copied with `Copy as Table...`.
 
 For quick lists, one resolver per line is enough. The protocol is inferred from the address when possible:
 
@@ -218,17 +250,17 @@ The build produces `build-macos/dnsbench.app`.
 
 ## Releases
 
-The GitHub release workflow runs for tags matching `v*` and can also be started manually.
+The GitHub release workflow runs for tags matching `v*` and can also be started manually to build without publishing. To release, set the version in `CMakeLists.txt`, then push the matching tag; the workflow stops if they differ.
 
 Release artifacts:
 
 - `dnsbench-macos-x86_64.zip`: macOS Intel `.app` bundle packaged with `macdeployqt`.
 - `dnsbench-macos-arm64.zip`: macOS Apple Silicon `.app` bundle packaged with `macdeployqt`.
-- `dnsbench-linux-amd64.zip`: Linux amd64 launcher, executable, Qt plugins, and non-system runtime libraries.
-- `dnsbench-linux-arm64.zip`: Linux arm64 launcher, executable, Qt plugins, and non-system runtime libraries.
-- `dnsbench-windows-amd64.zip`: Portable Windows amd64 version containing the executable and required Qt/OpenSSL DLLs.
+- `dnsbench-linux-amd64.tar.gz`, `dnsbench-linux-arm64.tar.gz`: Linux executable with Qt and other runtime libraries.
+- `dnsbench-windows-amd64.zip`: Portable Windows amd64 version with `dnsbench.exe`, `dnsbench-cli.exe` and the required DLLs.
 - `dnsbench-setup.exe`: Windows per-user installer.
+- `SHA256SUMS`: checksums; verify downloads with `sha256sum -c --ignore-missing SHA256SUMS`.
 
 The macOS artifacts are ad-hoc signed only, not Developer ID signed or notarized. Users may need to allow them through Gatekeeper manually.
 
-The Linux archives still require a glibc-compatible distribution, but bundle Qt, OpenSSL, and the other non-system shared libraries used by the application. Run the included `dnsbench` launcher rather than `dnsbench-bin` directly.
+To run the Linux build, unpack it and start `dnsbench/dnsbench`. It needs glibc 2.39 or later (Ubuntu 24.04, Fedora 40, Debian 13 or newer) and uses the graphics, X11 and font libraries of the system. Desktop installations have these; for headless use on a server, install them first, for example `sudo apt install libegl1 libopengl0 libglx0 libfontconfig1 libx11-6 libharfbuzz0b libp11-kit0`.

@@ -24,7 +24,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
+            appstream \
             cmake \
+            desktop-file-utils \
             libcurl4-openssl-dev \
             libqt6charts6-dev \
             libqt6sql6-sqlite \
@@ -40,4 +42,10 @@ jobs:
         run: cmake --build build
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+      - name: Check desktop metadata and scripts
+        run: |
+          desktop-file-validate packaging/linux/dnsbench.desktop
+          appstreamcli validate --no-net packaging/linux/*.metainfo.xml
+          shellcheck --severity=warning packaging/*/*.sh

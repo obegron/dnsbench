@@ -14,8 +14,12 @@
 
 namespace {
 
+// Only link-local addresses need their scope, and they are unreachable without it.
 QString stripScopeId(QString value)
 {
+    if (value.startsWith(QLatin1String("fe80:"), Qt::CaseInsensitive)) {
+        return value;
+    }
     const int percent = value.indexOf(QLatin1Char('%'));
     if (percent >= 0) {
         value.truncate(percent);
@@ -50,6 +54,12 @@ void collectAddressStrings(const QJsonValue& value, QStringList& out)
     if (value.isObject()) {
         const QJsonObject object = value.toObject();
         for (auto it = object.begin(); it != object.end(); ++it) {
+            // systemd-resolved lists compiled-in fallbacks (1.1.1.1, 8.8.8.8, ...)
+            // even when they are not in use. They are not the system's DNS.
+            if (it.key().compare(QLatin1String("fallbackServers"), Qt::CaseInsensitive) == 0
+                || it.key().compare(QLatin1String("currentServer"), Qt::CaseInsensitive) == 0) {
+                continue;
+            }
             collectAddressStrings(it.value(), out);
         }
     }

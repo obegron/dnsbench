@@ -33,7 +33,11 @@ QString addressFromSockaddr(const sockaddr* socketAddress)
         for (int i = 0; i < 16; ++i) {
             address[i] = ipv6->sin6_addr.u.Byte[i];
         }
-        return QHostAddress(address).toString();
+        QHostAddress host(address);
+        if (host.isLinkLocal() && ipv6->sin6_scope_id != 0) {
+            host.setScopeId(QString::number(ipv6->sin6_scope_id));
+        }
+        return host.toString();
     }
 
     return {};

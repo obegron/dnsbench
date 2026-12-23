@@ -19,8 +19,14 @@ namespace {
 bool headlessRequested(int argc, char* argv[])
 {
     for (int i = 1; i < argc; ++i) {
-        if (QString::fromLocal8Bit(argv[i]) == QLatin1String("--headless")) {
-            return true;
+        // Help, version and benchmark options only mean something on the command
+        // line, so do not open a window for them when --headless is left out.
+        const QString argument = QString::fromLocal8Bit(argv[i]).section(QLatin1Char('='), 0, 0);
+        for (const char* option : {"--headless", "-h", "--help", "--help-all", "-v", "--version", "-r", "--resolver",
+                 "--system-dns", "--samples", "--delay", "--domain-limit", "--domains-file", "--uncached", "--csv"}) {
+            if (argument == QLatin1String(option)) {
+                return true;
+            }
         }
     }
     return false;
@@ -95,7 +101,14 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     configureApplication();
     configureWidgetStyle(app);
-    app.setWindowIcon(QIcon(QStringLiteral(":/dnsbench.svg")));
+    // Lets Wayland and X11 desktops match the window to dnsbench.desktop.
+    QGuiApplication::setDesktopFileName(QStringLiteral("dnsbench"));
+    // PNG rather than SVG: rendering SVG needs a Qt plugin that may be missing.
+    QIcon icon;
+    for (int size : {16, 32, 48, 64, 128, 256}) {
+        icon.addFile(QStringLiteral(":/icons/dnsbench-%1.png").arg(size), QSize(size, size));
+    }
+    app.setWindowIcon(icon);
 
     auto* window = new MainWindow;
     window->show();

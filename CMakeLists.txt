@@ -13,7 +13,10 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Network Concurrent Gui Widgets Charts Sql Test)
+include(GNUInstallDirs)
+include(CTest) # Defines BUILD_TESTING, on by default.
+
+find_package(Qt6 REQUIRED COMPONENTS Core Network Concurrent Gui Widgets Charts Sql)
 find_package(CURL 7.68 REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(nlohmann_json CONFIG QUIET)
@@ -21,15 +24,18 @@ find_package(nlohmann_json CONFIG QUIET)
 qt_standard_project_setup()
 
 set(DNSBENCH_CORE_SOURCES
+    src/model/ResolverImport.cpp
     src/model/ResolverModel.cpp
     src/model/TestSites.cpp
     src/benchmark/DnsPacket.cpp
     src/benchmark/DnsMessage.cpp
     src/benchmark/PassAggregation.cpp
     src/benchmark/ResultRanking.cpp
+    src/benchmark/ResultSummary.cpp
     src/benchmark/Statistics.cpp
     src/export/ResultExporter.cpp
     src/session/SessionStore.cpp
+    src/checks/ResolverChecks.cpp
 )
 
 add_library(dnsbench_core STATIC ${DNSBENCH_CORE_SOURCES})
@@ -57,6 +63,7 @@ set(DNSBENCH_APP_SOURCES
     src/ui/ResultsTab.cpp
     src/ui/InspectorWidget.cpp
     src/ui/HistoryWidget.cpp
+    src/ui/ChecksWidget.cpp
     src/ui/TestSitesDialog.cpp
     src/ui/TimelineChart.cpp
     src/benchmark/BenchmarkController.cpp
@@ -97,11 +104,41 @@ target_link_libraries(dnsbench
 
 if(WIN32)
     target_link_libraries(dnsbench PRIVATE iphlpapi)
+    # Without this, Windows opens a console behind the main window.
+    set_target_properties(dnsbench PROPERTIES WIN32_EXECUTABLE TRUE)
+
+    # A GUI program cannot print to the console that started it, so the command
+    # line gets its own executable.
+    qt_add_executable(dnsbench-cli
+        src/cli/main.cpp
+        src/cli/HeadlessBenchmark.cpp
+        src/benchmark/BenchmarkController.cpp
+        src/benchmark/DohResolver.cpp
+        src/benchmark/DotResolver.cpp
+        src/benchmark/UdpResolver.cpp
+        src/detection/SystemDnsDetector.cpp
+        src/detection/WindowsDnsDetector.cpp
+        resources/resources.qrc
+    )
+    target_include_directories(dnsbench-cli PRIVATE src)
+    target_compile_definitions(dnsbench-cli PRIVATE DNSBENCH_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(dnsbench-cli PRIVATE dnsbench_core Qt6::Core Qt6::Network Qt6::Concurrent CURL::libcurl iphlpapi)
+
+    enable_language(RC)
+    foreach(target dnsbench dnsbench-cli)
+        set(DNSBENCH_RC_NAME ${target})
+        configure_file(packaging/windows/dnsbench.rc.in ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc @ONLY)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/${target}.rc)
+    endforeach()
+    install(TARGETS dnsbench-cli RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 if(APPLE)
+    target_sources(dnsbench PRIVATE resources/icons/dnsbench.icns)
+    set_source_files_properties(resources/icons/dnsbench.icns PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
     set_target_properties(dnsbench PROPERTIES
         MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_ICON_FILE dnsbench.icns
         MACOSX_BUNDLE_BUNDLE_NAME "DNS Benchmark"
         MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION}
         MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
@@ -111,20 +148,36 @@ endif()
 
 install(TARGETS dnsbench
     BUNDLE DESTINATION .
-    RUNTIME DESTINATION bin
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     install(FILES packaging/linux/dnsbench.desktop
-        DESTINATION share/applications
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
     )
+    install(FILES packaging/linux/io.github.obegron.dnsbench.metainfo.xml
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo
+    )
+    install(FILES LICENSE
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/dnsbench
+    )
+    foreach(size 16 32 48 64 128 256)
+        install(FILES resources/icons/dnsbench-${size}.png
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps
+            RENAME dnsbench.png
+        )
+    endforeach()
 
     install(FILES resources/dnsbench.svg
-        DESTINATION share/icons/hicolor/scalable/apps
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps
     )
 endif()
 
-enable_testing()
+if(NOT BUILD_TESTING)
+    return()
+endif()
+
+find_package(Qt6 REQUIRED COMPONENTS Test)
 
 qt_add_executable(test_statistics tests/test_statistics.cpp)
 target_link_libraries(test_statistics PRIVATE dnsbench_core Qt6::Test)
@@ -188,10 +241,30 @@ target_include_directories(test_doh_resolver PRIVATE src)
 target_link_libraries(test_doh_resolver PRIVATE dnsbench_core Qt6::Concurrent Qt6::Test CURL::libcurl)
 add_test(NAME test_doh_resolver COMMAND test_doh_resolver)
 
+qt_add_executable(test_dot_resolver
+    tests/test_dot_resolver.cpp
+    src/benchmark/DotResolver.cpp
+)
+target_include_directories(test_dot_resolver PRIVATE src)
+target_link_libraries(test_dot_resolver PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_dot_resolver COMMAND test_dot_resolver)
+
+qt_add_executable(test_resolver_import tests/test_resolver_import.cpp)
+target_link_libraries(test_resolver_import PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_resolver_import COMMAND test_resolver_import)
+
+qt_add_executable(test_result_summary tests/test_result_summary.cpp)
+target_link_libraries(test_result_summary PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_result_summary COMMAND test_result_summary)
+
 qt_add_executable(test_headless_cli tests/test_headless_cli.cpp)
 target_link_libraries(test_headless_cli PRIVATE Qt6::Core Qt6::Test)
-target_compile_definitions(test_headless_cli PRIVATE DNSBENCH_EXECUTABLE="$<TARGET_FILE:dnsbench>")
-add_dependencies(test_headless_cli dnsbench)
+set(DNSBENCH_CLI_TARGET dnsbench)
+if(WIN32)
+    set(DNSBENCH_CLI_TARGET dnsbench-cli)
+endif()
+target_compile_definitions(test_headless_cli PRIVATE DNSBENCH_EXECUTABLE="$<TARGET_FILE:${DNSBENCH_CLI_TARGET}>")
+add_dependencies(test_headless_cli ${DNSBENCH_CLI_TARGET})
 add_test(NAME test_headless_cli COMMAND test_headless_cli)
 
 qt_add_executable(test_dns_message tests/test_dns_message.cpp)
@@ -212,3 +285,7 @@ if(WIN32)
 endif()
 add_test(NAME test_workbench COMMAND test_workbench)
 set_tests_properties(test_workbench PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+qt_add_executable(test_resolver_checks tests/test_resolver_checks.cpp)
+target_link_libraries(test_resolver_checks PRIVATE dnsbench_core Qt6::Test)
+add_test(NAME test_resolver_checks COMMAND test_resolver_checks)

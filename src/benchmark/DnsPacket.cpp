@@ -93,13 +93,13 @@ quint16 readUInt16(const QByteArray& packet, int offset)
 
 }
 
-QByteArray DnsPacket::buildQuery(const QString& domain, quint16 transactionId, quint16 qtype)
+QByteArray DnsPacket::buildQuery(const QString& domain, quint16 transactionId, quint16 qtype, bool checkingDisabled)
 {
     QByteArray packet;
     packet.reserve(12 + domain.size() + 17);
 
     appendUInt16(packet, transactionId);
-    appendUInt16(packet, 0x0100); // recursion desired
+    appendUInt16(packet, 0x0100 | (checkingDisabled ? 0x0010 : 0)); // RD, optional CD
     appendUInt16(packet, 1);      // QDCOUNT
     appendUInt16(packet, 0);      // ANCOUNT
     appendUInt16(packet, 0);      // NSCOUNT
